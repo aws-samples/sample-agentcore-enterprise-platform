@@ -34,7 +34,7 @@ jobs:
       # it (deliberate: a participant may not have the venv yet), so without
       # these two the check reports "platform.yaml value not applied" here.
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
 
