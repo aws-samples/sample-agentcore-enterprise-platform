@@ -23,11 +23,11 @@ PINNED_LINE = re.compile(r"uses:\s*([^@\s]+)@([0-9a-f]{40})\b(.*)$")
 KNOWN_UNPINNED = {
     "control-library.yml": {
         "actions/checkout@v7",
-        "actions/setup-python@v7",
+        "actions/setup-python@v7.1.0",
         "hashicorp/setup-terraform@v4",
     },
     "label.yml": {"actions/labeler@v7"},
-    "shell-checks.yml": {"actions/checkout@v7", "actions/setup-python@v7"},
+    "shell-checks.yml": {"actions/checkout@v7", "actions/setup-python@v7.1.0"},
 }
 
 
