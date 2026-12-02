@@ -41,6 +41,9 @@ with a core stack.
 - Your `requires` are checked against the actual footprint per federation
   role — a gateway-requiring use case cannot be enabled in an account with no
   local gateway; the error says which side of a federation it belongs on.
+- Your `requires` also set deploy order: `app.py` makes each of your stacks
+  depend on the core stacks you list, so they deploy first and your SSM
+  lookups resolve. List every core stack whose parameters you read.
 - Your stacks appear in the deployment contract (`expected_stacks()`), the
   full-footprint plan, the parity gate in CI, and the destroy path — for
   free, because the contract is the single source everything consumes.

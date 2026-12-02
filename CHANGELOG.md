@@ -27,6 +27,14 @@ All notable changes to the accelerator are recorded here.
 - `presets/production.yaml` and `presets/federated.yaml` pin
   `identity.mode: direct` explicitly.
 
+### Fixed
+
+- `build` on a fresh account with a use case enabled no longer fails with
+  `Unable to fetch parameters [/<project>/<env>/gateway/url]`. Each use-case
+  stack now depends on the core stacks its manifest `requires`, so
+  `cdk deploy --all` deploys them first. The dependency sets deploy order only
+  and adds no cross-stack references.
+
 ### Upgrade note
 
 - Existing `entra_id` deployments whose `platform.yaml` omits `identity.mode`

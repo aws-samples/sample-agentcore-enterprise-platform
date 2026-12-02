@@ -950,6 +950,20 @@ if platform_config and platform_config.use_cases:
         _mod = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_mod)
         _mod.build(app, _uc_ctx, platform_config.use_cases[_uc_name] or {})
+        # Deploy order only. The use case reads the platform through SSM at
+        # deploy time, so a full `deploy.sh build` must finish the core stacks
+        # its manifest `requires` first, or the parameter lookups fail on a
+        # fresh account. add_dependency adds no cross-stack references, so the
+        # SSM-only contract above still holds. A missing required stack is the
+        # contract's error to report (expected_stacks), not this loop's.
+        for _suffix in _manifest.stacks:
+            _uc_stack = app.node.try_find_child(f"{prefix}-{_suffix}")
+            if not isinstance(_uc_stack, cdk.Stack):
+                continue
+            for _req in _manifest.requires:
+                _core = app.node.try_find_child(f"{prefix}-{_req}")
+                if isinstance(_core, cdk.Stack):
+                    _uc_stack.add_dependency(_core)
 
 # ── Cost-allocation tags ──
 # Component = the stack's suffix in the deployment contract (expected_stacks),

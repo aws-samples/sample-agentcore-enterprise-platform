@@ -31,6 +31,7 @@ during development or a live workshop run, not a hypothetical.
 | `python3.13: NOT FOUND` | [Prerequisites](#python313-not-found) |
 | `AWS credentials invalid or expired` | [Credentials](#aws-credentials-invalid-or-expired) |
 | Deploy fails, no useful error | [CloudFormation events](#a-stack-fails-and-the-cdk-output-is-not-enough) |
+| `Unable to fetch parameters [...]` on a use case | [Use-case deploy order](#a-use-case-fails-with-unable-to-fetch-parameters-from-parameter-store) |
 | Agent invoke returns `Unauthorized` | [JWT verification](#invoke-returns-unauthorized) |
 | Agent invoke returns HTTP 424 | [Protocol mismatch](#invoke-returns-http-424) |
 | `Authorization method mismatch` | [SigV4 vs JWT](#authorization-method-mismatch-on-invoke) |
@@ -153,6 +154,24 @@ aws cloudformation describe-stack-events --stack-name <stack> \
   --query "StackEvents[?contains(ResourceStatus,'FAILED')].{r:LogicalResourceId,reason:ResourceStatusReason}" \
   --output json | head -30
 ```
+
+### A use case fails with `Unable to fetch parameters` from parameter store
+
+```
+agentcore-workshop-dev-uc-my-agent: creating CloudFormation changeset...
+Unable to fetch parameters [/agentcore-workshop/dev/gateway/url] from parameter store for this account.
+```
+
+The use case deployed before the core stack that publishes that parameter.
+The changeset fails before a stack exists, so the CloudFormation console has
+nothing to show. Use cases read the platform through SSM at deploy time, and
+`app.py` orders them after the core stacks named in the use case's
+`use-cases/<name>/manifest.yaml` `requires:` list. Add the missing core stack
+to `requires` (the suffix, for example `gateway`), then run `build` again.
+
+On a checkout from before this ordering was added, deploy the platform first:
+set `use_cases: {}` in `platform.yaml`, run `build`, restore the use case, and
+run `build` again.
 
 ### `enable_resource_policies=true` requires an AWS Organizations ID
 
