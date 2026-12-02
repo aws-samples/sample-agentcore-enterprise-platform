@@ -371,6 +371,42 @@ def test_agent_error_after_partial_text_fails(body):
         check_agent_reply(body)
 
 
+# Captured from a live `verify` on a CMK-encrypted memory whose runtime role
+# had no KMS grant (trimmed metadata). The model answered, then the memory
+# write failed: verify must fail on the trailing error event, not pass on
+# the answer.
+_KMS_MEMORY_FAILURE = _sse(
+    {
+        "content": [{"type": "text", "text": "Ready", "index": 0}],
+        "type": "AIMessageChunk",
+        "tool_calls": [],
+    },
+    {
+        "content": [{"type": "text", "text": ".", "index": 0}],
+        "type": "AIMessageChunk",
+        "tool_calls": [],
+    },
+    {
+        "content": "",
+        "response_metadata": {"stopReason": "end_turn"},
+        "type": "AIMessageChunk",
+        "chunk_position": "last",
+    },
+    {
+        "status": "error",
+        "error": "An error occurred (AccessDeniedException) when calling the "
+        "CreateEvent operation: Unable to perform KMS operations",
+    },
+)
+
+
+def test_memory_write_failure_after_answer_fails_the_check():
+    with pytest.raises(
+        RuntimeVerificationError, match="agent reported an error: .*KMS operations"
+    ):
+        check_agent_reply(_KMS_MEMORY_FAILURE)
+
+
 def test_failed_langgraph_tool_message_is_left_to_the_tool_check():
     body = _langgraph("Healthy", status="error")
     check_agent_reply(body)
