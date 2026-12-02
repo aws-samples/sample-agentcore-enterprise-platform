@@ -777,6 +777,9 @@ if not is_fed_platform:
         allowed_audience=allowed_audience,
         require_guardrails=require_guardrails,
         retain_data=production_mode,
+        memory_kms_key_arn=security_stack.kms_key.key_arn
+        if (security_stack and security_stack.kms_key)
+        else "",
         extra_env_vars={
             "GATEWAY_URL": gateway_url_for_runtimes,
             "GATEWAY_CREDENTIAL_PROVIDER_NAME": identity_stack.gateway_credential_provider_name,

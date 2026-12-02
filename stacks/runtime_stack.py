@@ -122,6 +122,9 @@ class RuntimeStack(cdk.Stack):
         require_guardrails: bool = False,
         retain_data: bool = False,
         log_retention_days: int = 30,
+        # CMK that encrypts the AgentCore Memory this runtime writes to. Empty
+        # when memory uses the AWS-owned key or the runtime uses no memory.
+        memory_kms_key_arn: str = "",
         # ── Migration (image-source) mode ──
         # Set source_image (registry ref) or build_context (local dir) and the
         # stack builds the migration adapter (migration/adapter/) ON TOP of the
@@ -469,6 +472,7 @@ class RuntimeStack(cdk.Stack):
             allowed_models=allowed_models,
             guardrail=guardrail,
             sdk_local_identity=runtime_type == "a2a_agent",
+            memory_kms_key_arn=memory_kms_key_arn,
         )
         if migration_secret_names:
             # The adapter resolves each declared migration secret into the
@@ -760,6 +764,7 @@ class RuntimeStack(cdk.Stack):
         allowed_models: list[str] | None = None,
         guardrail: bedrock.CfnGuardrail | None = None,
         sdk_local_identity: bool = False,
+        memory_kms_key_arn: str = "",
     ) -> None:
         """Attach the standard AgentCore Runtime permissions to a role.
 
@@ -974,6 +979,23 @@ class RuntimeStack(cdk.Stack):
                 ],
             ),
         ]
+        if memory_kms_key_arn:
+            # A CMK-encrypted memory makes AgentCore call KMS with the CALLER's
+            # identity (forward access session), so CreateEvent/ListEvents fail
+            # with "Unable to perform KMS operations" without this. Scoped to
+            # the one key, and only when used through AgentCore.
+            statements.append(
+                iam.PolicyStatement(
+                    sid="AgentCoreMemoryCmk",
+                    actions=["kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"],
+                    resources=[memory_kms_key_arn],
+                    conditions={
+                        "StringEquals": {
+                            "kms:ViaService": f"bedrock-agentcore.{cdk.Stack.of(role).region}.amazonaws.com"
+                        }
+                    },
+                )
+            )
         if guardrail is not None:
             statements += [
                 # Using a guardrail during inference requires ApplyGuardrail on

@@ -328,3 +328,58 @@ def test_http_runtime_has_no_sdk_local_identity_statement(synth_statements):
     assert not any(
         s.get("Sid") == "AgentCoreSdkLocalIdentity" for s in synth_statements
     )
+
+
+MEMORY_KEY_ARN = (
+    "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
+)
+
+
+def _kms_statements(memory_kms_key_arn: str) -> list[dict]:
+    cdk = pytest.importorskip("aws_cdk")
+    assertions = pytest.importorskip("aws_cdk.assertions")
+    from stacks.runtime_stack import RuntimeStack
+
+    app = cdk.App()
+    stack = RuntimeStack(
+        app,
+        "RuntimeMemoryCmkTest",
+        project_name="proj",
+        environment="dev",
+        component_name="orchestrator",
+        source_dir="infra_utils",
+        memory_kms_key_arn=memory_kms_key_arn,
+        env=cdk.Environment(account="111122223333", region="us-east-1"),
+    )
+    template = assertions.Template.from_stack(stack)
+    statements = []
+    for resource in template.find_resources("AWS::IAM::Policy").values():
+        statements += resource["Properties"]["PolicyDocument"]["Statement"]
+    return [
+        s
+        for s in statements
+        if any(a.startswith("kms:") for a in _as_list(s["Action"]))
+    ]
+
+
+def test_memory_cmk_grant_is_scoped_to_the_key_via_agentcore():
+    """A CMK-encrypted memory needs KMS on the caller's role, or CreateEvent
+    fails with "Unable to perform KMS operations". Only that key, only via
+    AgentCore."""
+    statements = _kms_statements(MEMORY_KEY_ARN)
+    assert len(statements) == 1
+    grant = statements[0]
+    assert grant["Effect"] == "Allow"
+    assert set(_as_list(grant["Action"])) == {
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+        "kms:DescribeKey",
+    }
+    assert _as_list(grant["Resource"]) == [MEMORY_KEY_ARN]
+    assert grant["Condition"] == {
+        "StringEquals": {"kms:ViaService": "bedrock-agentcore.us-east-1.amazonaws.com"}
+    }
+
+
+def test_no_kms_grant_without_a_memory_cmk():
+    assert _kms_statements("") == []
