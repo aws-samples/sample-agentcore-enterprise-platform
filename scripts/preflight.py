@@ -479,6 +479,13 @@ class Preflight:
                 "not required on the federated platform side (runtimes are in workloads)",
             )
             return
+        if self.config.deployment.footprint == "use-cases":
+            self.reporter.pass_(
+                "Bedrock model",
+                "not required: deployment.footprint 'use-cases' deploys no agent "
+                "runtimes (the use case checks its own models)",
+            )
+            return
         if self.config.migration is not None and not self.config.agents.model_id:
             self.reporter.warn(
                 "Bedrock model",

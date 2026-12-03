@@ -42,6 +42,7 @@ DESCRIPTIONS: dict[str, str] = {
     "use_cases": "Opt-in use cases: name → that use case's own config block, passed to its `build()` untouched (`{}` enables with defaults). Names must exist under `use-cases/`, so a typo is an error, not a silent no-op. Their stacks ride at the end of the footprint.",
     # deployment
     "deployment.mode": "`workshop` keeps disposable lifecycle defaults. `production` retains stateful resources and fails validation unless enterprise identity, networking, audit, authorization, guardrails, model allow-listing and monitored alarms are all configured. This key is the source of truth: a `DEPLOYMENT_MODE` or `-c deployment_mode` value that differs from it stops the synth with an error, so a stray variable cannot downgrade production. Only `-c allow_mode_override=true` (context only, never an environment variable) forces the other mode, with a loud warning.",
+    "deployment.footprint": "`platform` deploys the agent platform (auth, identity, memory, gateway, agent runtimes, observability) and any enabled use cases. `use-cases` deploys only the enabled use cases and the core stacks they need: networking, and the AgentCore Gateway with its auth stack when a use case asks for it. No agent runtimes, memory, identity or observability stacks, and the production-control gate covers only what is deployed.",
     "deployment.strategy": "`centralized` puts everything in one account. `distributed` means each team deploys its own copy of this file. `federated` splits shared services (auth, gateway) into `platform_account` from agent runtimes in `workload_accounts`; the account you deploy into decides the role, the same file works in both.",
     "deployment.platform_account": "12-digit account this deployment may modify. Required for production and for centralized/distributed enterprise-IdP deployments; in a federated deployment it hosts the shared services.",
     "deployment.workload_accounts": "12-digit accounts that run agent runtimes in a `federated` deployment. Deploying a federated file from an account in neither list is a hard error.",
@@ -223,6 +224,7 @@ LEGACY_ENV = {"MIGRATION_ENV"}
 # Keys whose value changes WHICH stacks expected_stacks() returns (not just
 # how a stack is configured). Read from expected_stacks() by hand.
 FOOTPRINT = {
+    "deployment.footprint",
     "deployment.strategy",
     "agents.a2a",
     "security.networking",

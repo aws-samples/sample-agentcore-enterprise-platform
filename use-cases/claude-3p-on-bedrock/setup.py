@@ -8,7 +8,8 @@
 It covers the AWS-side tasks of docs/walkthrough.md and the platform settings the use
 case depends on:
 
-  0. platform    Region, account pin, security.networking, a platform model in the Region
+  0. platform    Region, account pin, footprint (this use case alone, or with the agent
+                 platform), security.networking, a platform model in the Region (platform only)
   1. hostname    hostname, DNS mode (customer CNAME or Route 53 private zone), client CIDRs
   2. certificate existing ACM cert | NEW ACM public cert (DNS validation) | import | test-only CA
   3. Entra ID    tenant, app, email domains; prints the portal checklist; optional read-only
@@ -52,6 +53,8 @@ PLATFORM_VPC = ipaddress.ip_network(
     "10.0.0.0/16"
 )  # fixed by the networking stack today
 DEFAULT_TRUSTED_PROXIES = ["10.0.2.0/24", "10.0.3.0/24"]
+# Regions with the AgentCore web search connector (infra_utils.platform_config).
+WEB_SEARCH_REGIONS = {"us-east-1", "eu-west-1", "ap-northeast-1"}
 STABLE_URL = "https://downloads.claude.ai/claude-code-releases/stable"
 ANSWERS_DIR = Path.home() / ".claude-3p-on-bedrock"
 # Backups of platform.yaml live here, not next to it: a .bak in the repository
@@ -367,6 +370,35 @@ def set_nested_scalar(
     return text[: m.start(2)] + new_body + text[m.end(2) :]
 
 
+def put_nested_scalar(
+    text: str, parent: str, key: str, value: str, comment: str = ""
+) -> str:
+    """set_nested_scalar, appending a new `parent:` block when the file has none."""
+    out = set_nested_scalar(text, parent, key, value, comment)
+    if out is not None:
+        return out
+    tail = f"   # {comment}" if comment else ""
+    return text.rstrip("\n") + f"\n\n{parent}:\n  {key}: {value}{tail}\n"
+
+
+MINIMAL_MANIFEST = """\
+# Written by use-cases/claude-3p-on-bedrock/setup.py: this use case without the agent platform.
+# deployment.footprint: platform adds the platform's own agent, memory and monitoring stacks.
+project: agentcore-workshop
+environment: dev
+region: us-east-1
+
+deployment:
+  footprint: use-cases
+"""
+
+
+def write_minimal_manifest(path: Path) -> None:
+    """The smallest platform.yaml that deploys this use case alone (the wizard fills in the rest)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(MINIMAL_MANIFEST)
+
+
 # ── terminal interaction ─────────────────────────────────────────────────────
 
 
@@ -498,6 +530,9 @@ class Aws:
 
 
 class Wizard:
+    # True: deployment.footprint is use-cases (set in __init__ from the file).
+    only = False
+
     def __init__(self, manifest: Path, ui: UI, answers: dict):
         self.manifest = manifest
         self.ui = ui
@@ -507,6 +542,8 @@ class Wizard:
         self.existing = ((self.raw.get("use_cases") or {}).get(USE_CASE)) or {}
         self.aws: Aws | None = None
         self.cfg: dict[str, Any] = {}
+        # deployment.footprint: use-cases: no agent platform, only this use case.
+        self.only = (self.raw.get("deployment") or {}).get("footprint") == "use-cases"
 
     # defaults: answers file > existing block > built-in
     def default_for(self, key: str, fallback=None):
@@ -554,6 +591,7 @@ class Wizard:
                 )
                 or new
             )
+        new = self._footprint(new)
         if not (self.raw.get("security") or {}).get("networking"):
             print(
                 "  The gateway runs inside the platform's private network (VPC), so this use case\n"
@@ -566,16 +604,13 @@ class Wizard:
                 "Turn on security.networking (the networking stack will be deployed)?",
                 True,
             ):
-                new = (
-                    set_nested_scalar(
-                        new,
-                        "security",
-                        "networking",
-                        "true",
-                        "VPC the use case runs in",
-                    )
-                    or new
+                new = put_nested_scalar(
+                    new, "security", "networking", "true", "VPC the use case runs in"
                 )
+        if self.only:
+            self.answers["region"] = region
+            self._write_if_changed(new, "platform settings")
+            return
         profiles = self.aws.anthropic_profiles()
         model = (self.raw.get("agents") or {}).get(
             "model_id"
@@ -627,6 +662,42 @@ class Wizard:
             self.answers["platform_model_id"] = pick
         self.answers["region"] = region
         self._write_if_changed(new, "platform settings")
+
+    def _footprint(self, text: str) -> str:
+        current = (self.raw.get("deployment") or {}).get("footprint", "platform")
+        print(
+            "\n  What do you deploy?\n"
+            "    this use case only  the network and the Claude apps gateway; with the AgentCore\n"
+            "                        tools (step 7) also the AgentCore Gateway and its sign-in.\n"
+            "                        No agent runtimes, memory or monitoring stacks.\n"
+            "    the whole platform  everything above plus the platform's own agent and its stacks."
+        )
+        # A re-run keeps the file's choice. Switching a deployed platform to the
+        # use-case footprint stops managing the agent stacks, so it is never the default.
+        explicit = "footprint" in (self.raw.get("deployment") or {})
+        if explicit and (self.ui.assume_yes or not self.ui.interactive):
+            # --yes means "yes to everything", which must not flip a choice the file already makes.
+            self.only = current == "use-cases"
+            return text
+        default = current == "use-cases" or not (explicit or self.existing)
+        self.only = self.ui.confirm(
+            "Deploy this use case only, without the agent platform?", default
+        )
+        wanted = "use-cases" if self.only else "platform"
+        if wanted == current:
+            return text
+        if current == "platform" and self.only and self.existing:
+            print(
+                "  ! This file already has the use case on the full platform. With the use case\n"
+                "    alone, deploy.sh no longer manages the agent stacks it deployed before; they\n"
+                "    stay in AWS until you destroy them."
+            )
+            if not self.ui.confirm("Switch to this use case only?"):
+                self.only = False
+                return text
+        return put_nested_scalar(
+            text, "deployment", "footprint", wanted, "use case alone, or the platform"
+        )
 
     # 1 ─────────────────────────────────────────────────────────────────────
     def step_hostname(self) -> None:
@@ -1287,11 +1358,16 @@ class Wizard:
     def step_agentcore(self) -> None:
         header("7. AgentCore Gateway tools in Claude Code and Cowork (optional)")
         print(
-            "  Adds the platform's AgentCore Gateway (web search and other targets) as an\n"
-            "  MCP server. People sign in to it with Entra ID; no proxy, no Cognito.\n"
-            "  Needs: the platform on identity.mode: direct with the 'AgentCore Gateway'\n"
-            "  Entra app (docs/walkthrough.md: Register the AgentCore Gateway in Entra)."
+            "  Adds an AgentCore Gateway (web search and other targets) as an MCP server.\n"
+            "  People sign in to it with Entra ID; no proxy, no Cognito.\n"
+            "  Needs: the 'AgentCore Gateway' Entra app (docs/walkthrough.md: Register the\n"
+            "  AgentCore Gateway in Entra) and platform.yaml on identity.mode: direct."
         )
+        if self.only:
+            print(
+                "  Without it the use case runs on its own. With it, the deployment also gets the\n"
+                "  AgentCore Gateway and its sign-in stack (two more stacks), with web search."
+            )
         prev = self.existing.get("agentcore_tools") or {}
         if not self.ui.confirm(
             "Give Claude Code and Cowork the AgentCore tools?", bool(prev)
@@ -1300,7 +1376,9 @@ class Wizard:
             return
         ident = self.raw.get("identity") or {}
         direct = ident.get("idp") == "entra_id" and ident.get("mode") == "direct"
-        if not direct:
+        if not direct and self.only:
+            pass  # written below, once the app's client ID is known
+        elif not direct:
             print(
                 "  ! platform.yaml identity is not Entra direct mode, so the AgentCore\n"
                 "    Gateway won't accept Entra sign-ins. Set identity: idp entra_id,\n"
@@ -1320,6 +1398,10 @@ class Wizard:
             print(
                 "  ! differs from identity.client_id; the gateway accepts only that app's tokens"
             )
+        if self.only:
+            self._gateway_settings(block["client_id"], direct)
+            ident = self.raw.get("identity") or {}
+            direct = True
         names = [t["name"] for t in self.cfg.get("teams", [])]
 
         def teams_ok(v: str) -> str | None:
@@ -1351,6 +1433,52 @@ class Wizard:
                 "  gateway stack too; then add its URL in Entra as described in the walkthrough."
             )
         self.cfg["agentcore_tools"] = block
+
+    def _gateway_settings(self, client_id: str, direct: bool) -> None:
+        """What the AgentCore Gateway needs in platform.yaml when the agent platform is absent:
+        Entra direct sign-in with this app, and a tool (web search) so the gateway isn't empty."""
+        new = self.text
+        if not direct:
+            tenant = (self.cfg.get("oidc") or {}).get("tenant_id", "")
+            print(
+                "\n  The gateway's sign-in comes from platform.yaml (identity:). Setting:\n"
+                f"    idp entra_id, mode direct, tenant {tenant}, client {client_id},\n"
+                "    client_secret_name agentcore/entra-platform (a Secrets Manager NAME)"
+            )
+            if not self.ui.confirm("Write the identity block?", True):
+                return
+            for key, value in (
+                ("idp", "entra_id"),
+                ("mode", "direct"),
+                ("tenant_id", f'"{tenant}"'),
+                ("client_id", f'"{client_id}"'),
+                ("client_secret_name", "agentcore/entra-platform"),
+            ):
+                new = put_nested_scalar(new, "identity", key, value)
+            print(
+                "  Store that app's client secret in Secrets Manager under the name above\n"
+                "  (docs/walkthrough.md: Prepare the AWS account) before you deploy."
+            )
+        gw = (self.raw.get("gateway") or {}).get("web_search", "auto")
+        if gw in (False, "off"):
+            print(
+                "  ! gateway.web_search is off: list gateway.tools or the gateway has none"
+            )
+        elif gw not in (True, "on"):
+            region = self.answers.get("region") or self.raw.get("region")
+            if region in WEB_SEARCH_REGIONS:
+                new = put_nested_scalar(
+                    new, "gateway", "web_search", '"on"', "AgentCore web search"
+                )
+                print(
+                    f"  gateway.web_search: on ({region} has the web search connector)"
+                )
+            else:
+                print(
+                    f"  ! Web search isn't offered in {region}. List a tool under gateway.tools\n"
+                    "    (docs/GATEWAY_TARGETS.md) or the gateway would have none."
+                )
+        self._write_if_changed(new, "AgentCore Gateway settings")
 
     # 8 ─────────────────────────────────────────────────────────────────────
     def step_write(self) -> None:
@@ -1543,14 +1671,17 @@ def check(manifest: Path) -> int:
             + region
             + (f"; missing {missing}" if missing else ""),
         )
-        pm = (raw.get("agents") or {}).get(
-            "model_id"
-        ) or "us.anthropic.claude-sonnet-4-6"
-        record_result(
-            "PASS" if pm in profiles else "WARN",
-            f"platform agent model {pm}"
-            + ("" if pm in profiles else " not in this Region (doctor FAIL)"),
-        )
+        if (raw.get("deployment") or {}).get("footprint") == "use-cases":
+            record_result("PASS", "use case alone: no platform agent model needed")
+        else:
+            pm = (raw.get("agents") or {}).get(
+                "model_id"
+            ) or "us.anthropic.claude-sonnet-4-6"
+            record_result(
+                "PASS" if pm in profiles else "WARN",
+                f"platform agent model {pm}"
+                + ("" if pm in profiles else " not in this Region (doctor FAIL)"),
+            )
     except Exception as e:  # noqa: BLE001 - listing is advisory: WARN, keep checking
         record_result("WARN", f"Bedrock profiles not listed: {e.__class__.__name__}")
     try:
@@ -1634,10 +1765,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     manifest = Path(args.manifest).expanduser()
     if not manifest.exists():
+        if args.command == "check":
+            print(f"FAIL: {manifest} not found. Run the wizard to create it.")
+            return 1
+        write_minimal_manifest(manifest)
         print(
-            f"FAIL: {manifest} not found. Create it first: ./scripts/deploy.sh design --profile greenfield"
+            f"  {manifest} did not exist: wrote a minimal one for this use case alone."
         )
-        return 1
     if args.command == "check":
         return check(manifest)
     answers = (

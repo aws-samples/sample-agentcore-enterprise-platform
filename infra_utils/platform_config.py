@@ -525,8 +525,15 @@ def known_gateway_tools(tools_dir: Path = TOOLS_DIR) -> list[str]:
     return sorted(names)
 
 
-def gateway_tool_errors(tools: list, known: list[str] | None = None) -> list[str]:
-    """Errors for an empty gateway.tools list or unknown bare tool names."""
+def gateway_tool_errors(
+    tools: list, known: list[str] | None = None, *, allow_empty: bool = False
+) -> list[str]:
+    """Errors for an empty gateway.tools list or unknown bare tool names.
+
+    allow_empty: a use-cases footprint's gateway may carry web search alone
+    (PlatformConfig._use_case_footprint_is_complete checks it has a tool)."""
+    if not tools and allow_empty:
+        return []
     if not tools:
         return [
             (
@@ -810,6 +817,13 @@ class DeploymentConfig(BaseModel):
 
     mode: Literal["workshop", "production"] = "workshop"
     strategy: Literal["centralized", "distributed", "federated"] = "centralized"
+    # platform — the agent platform (auth, identity, memory, gateway, runtimes,
+    #     observability) plus any enabled use cases. The default.
+    # use-cases — only the enabled use cases and the core stacks they need:
+    #     networking (security.networking) and, when a use case asks for it,
+    #     the AgentCore Gateway with its auth stack. No agent runtimes, memory,
+    #     identity or observability stacks. See PlatformConfig.expected_stacks.
+    footprint: Literal["platform", "use-cases"] = "platform"
     platform_account: str = ""
     workload_accounts: list[str] = Field(default_factory=list)
     federation: FederationConfig = Field(default_factory=FederationConfig)
@@ -2480,6 +2494,9 @@ class UseCaseManifest(BaseModel):
     summary: str
     # Core stack suffixes this use case needs in the footprint (e.g. gateway).
     requires: list[str] = Field(default_factory=list)
+    # Core stack suffixes needed only when a key of the use case's own config
+    # block is set (non-empty), e.g. {agentcore_tools: [gateway]}.
+    requires_when: dict[str, list[str]] = Field(default_factory=dict)
     # Stack suffixes this use case adds. Namespaced so a contribution can
     # never collide with (or masquerade as) a core stack.
     stacks: list[str] = Field(min_length=1)
@@ -2494,6 +2511,50 @@ class UseCaseManifest(BaseModel):
         if bad:
             raise ValueError(f"use-case stack suffixes must start with 'uc-': {bad}")
         return v
+
+    def required_stacks(self, config: dict | None) -> set[str]:
+        """Core stack suffixes this use case needs, given its config block."""
+        config = config or {}
+        needed = set(self.requires)
+        for key, suffixes in self.requires_when.items():
+            if config.get(key):
+                needed.update(suffixes)
+        return needed
+
+
+# Core stacks a deployment.footprint 'use-cases' can include. The gateway
+# brings auth (its token issuer); the agent stacks need the platform footprint.
+USE_CASE_FOOTPRINT_CORE = frozenset({"networking", "security", "auth", "gateway"})
+
+
+def production_controls_in_scope(
+    footprint: str, gateway: bool
+) -> frozenset[str] | None:
+    """The production controls that apply to a footprint. None means all.
+
+    A use-cases footprint has no agent runtimes, memory or observability
+    stack, so their controls (guardrails, model allow-list, Cedar on runtimes,
+    alarms, ...) have nothing to apply to. What remains is the account and
+    network posture, plus the gateway's own controls when it is deployed.
+    """
+    if footprint != "use-cases":
+        return None
+    scope = {
+        "deployment.platform_account",
+        "security.networking",
+        "security.cloudtrail_alerting",
+        "security.org_id",
+    }
+    if gateway:
+        scope |= {
+            "identity.idp",
+            "identity.mode",
+            "security.egress_filter",
+            "security.cedar.enabled",
+            "security.cedar.mode",
+            "gateway.web_search",
+        }
+    return frozenset(scope)
 
 
 def discover_use_cases(root: Path = USE_CASES_DIR) -> dict[str, UseCaseManifest]:
@@ -2656,15 +2717,95 @@ class PlatformConfig(BaseModel):
             )
         return self
 
+    @model_validator(mode="before")
+    @classmethod
+    def _use_case_footprint_gateway_has_no_sample_tool(cls, data):
+        # The platform's gateway ships the sample-tool demo Lambda by default.
+        # A use-cases footprint has no agents to demo it to, so its gateway
+        # carries only what gateway.tools lists (plus web search).
+        if not isinstance(data, dict):
+            return data
+        if (data.get("deployment") or {}).get("footprint") != "use-cases":
+            return data
+        gateway = data.get("gateway")
+        if gateway is None:
+            return {**data, "gateway": {"tools": []}}
+        if isinstance(gateway, dict) and "tools" not in gateway:
+            return {**data, "gateway": {**gateway, "tools": []}}
+        return data
+
+    def use_case_core_needs(self) -> set[str]:
+        """Core stack suffixes the enabled use cases need, given their config."""
+        if not self.use_cases:
+            return set()
+        manifests = discover_use_cases()
+        needed: set[str] = set()
+        for name, block in self.use_cases.items():
+            needed |= manifests[name].required_stacks(block)
+        return needed
+
+    @model_validator(mode="after")
+    def _use_case_footprint_is_complete(self) -> PlatformConfig:
+        if self.deployment.footprint != "use-cases":
+            return self
+        errors: list[str] = []
+        if not self.use_cases:
+            errors.append(
+                "deployment.footprint 'use-cases' deploys only use cases: enable "
+                "one under use_cases:"
+            )
+        if self.deployment.strategy == "federated":
+            errors.append(
+                "deployment.footprint 'use-cases' runs in one account: use "
+                "strategy centralized or distributed"
+            )
+        if self.migration is not None:
+            errors.append(
+                "migration: needs an agent runtime, which deployment.footprint "
+                "'use-cases' doesn't deploy"
+            )
+        manifests = discover_use_cases() if self.use_cases else {}
+        for name in sorted(self.use_cases):
+            needed = manifests[name].required_stacks(self.use_cases[name])
+            other = sorted(needed - USE_CASE_FOOTPRINT_CORE)
+            if other:
+                errors.append(
+                    f"use case {name!r} needs {other}, which only "
+                    "deployment.footprint 'platform' deploys"
+                )
+            if "networking" in needed and not self.security.networking:
+                errors.append(
+                    f"use case {name!r} runs in the platform VPC: set "
+                    "security.networking: true"
+                )
+            if "security" in needed and not self.security.cloudtrail_alerting:
+                errors.append(
+                    f"use case {name!r} needs the security stack: set "
+                    "security.cloudtrail_alerting: true"
+                )
+        if "gateway" in self.use_case_core_needs() and not (
+            self.web_search_enabled or self.gateway.tools
+        ):
+            errors.append(
+                "the AgentCore Gateway would have no tools: set gateway.web_search "
+                f"to on (Regions {sorted(WEB_SEARCH_REGIONS)}) or list gateway.tools"
+            )
+        if errors:
+            raise ValueError("\n".join(errors))
+        return self
+
     @model_validator(mode="after")
     def _production_controls_are_complete(self) -> PlatformConfig:
         if self.deployment.mode != "production":
             return self
 
         missing: list[str] = []
+        scope = production_controls_in_scope(
+            self.deployment.footprint, "gateway" in self.use_case_core_needs()
+        )
 
         def require(condition: bool, field: str, expectation: str) -> None:
-            if not condition:
+            if not condition and (scope is None or field in scope):
                 missing.append(f"{field}: {expectation}")
 
         require(
@@ -2790,8 +2931,28 @@ class PlatformConfig(BaseModel):
         deployed into decides the role (platform: shared services, no agent
         runtimes; workload: runtimes + own memory/identity, no auth/gateway).
         """
-        role = self.federated_role(account)
         prefix = f"{self.project}-{self.environment}"
+        if self.deployment.footprint == "use-cases":
+            # Only what the use cases run on; the validator above has already
+            # refused a use case whose needs this footprint can't meet.
+            needed = self.use_case_core_needs()
+            core = [
+                s
+                for s, present in (
+                    ("networking", self.security.networking),
+                    ("security", self.security.cloudtrail_alerting),
+                    ("auth", "gateway" in needed or "auth" in needed),
+                    ("gateway", "gateway" in needed),
+                )
+                if present
+            ]
+            manifests = discover_use_cases()
+            return [f"{prefix}-{s}" for s in core] + [
+                f"{prefix}-{s}"
+                for name in sorted(self.use_cases)
+                for s in manifests[name].stacks
+            ]
+        role = self.federated_role(account)
         stacks: list[str] = []
         # The VPC only hosts agent runtimes: none on a federated platform side.
         if self.security.networking and role != "platform":
@@ -2820,7 +2981,9 @@ class PlatformConfig(BaseModel):
             manifests = discover_use_cases()
             suffixes = {s.removeprefix(f"{prefix}-") for s in stacks}
             for name in sorted(self.use_cases):
-                missing = sorted(set(manifests[name].requires) - suffixes)
+                missing = sorted(
+                    manifests[name].required_stacks(self.use_cases[name]) - suffixes
+                )
                 if missing:
                     raise ValueError(
                         f"use case {name!r} requires {missing}, absent from this "
@@ -3840,23 +4003,35 @@ def design_plan(config: PlatformConfig, account: str = "") -> list[str]:
     stacks = (
         config.expected_stacks(account) if (dep.strategy != "federated" or role) else []
     )
+    has_auth = dep.footprint == "platform" or any(s.endswith("-auth") for s in stacks)
     lines = [
         f"Design: {config.project}-{config.environment} in {config.region}",
         f"  Mode: {dep.mode}",
         f"  Topology: {dep.strategy}"
         + (f", this account is the {role} side" if role else "")
         + (f" (account {account})" if account else ""),
-        *sign_in_lines(config, account),
-        f"  Agent pattern: {config.agents.pattern}"
-        + (f", model {config.agents.model_id}" if config.agents.model_id else "")
-        + (" (allow-listed)" if config.agents.allowed_models else "")
-        + (
-            f", orchestrator runtime generation "
-            f"{config.agents.orchestrator_runtime_generation} "
-            "(controlled replacement)"
-            if config.agents.orchestrator_runtime_generation > 1
-            else ""
+        # A use-cases footprint has a sign-in only when it deploys the gateway.
+        *(sign_in_lines(config, account) if has_auth else []),
+        *(
+            ["  Footprint: use cases only (no agent runtimes, memory or observability)"]
+            if dep.footprint == "use-cases"
+            else []
         ),
+    ]
+    if dep.footprint == "platform":
+        lines.append(
+            f"  Agent pattern: {config.agents.pattern}"
+            + (f", model {config.agents.model_id}" if config.agents.model_id else "")
+            + (" (allow-listed)" if config.agents.allowed_models else "")
+            + (
+                f", orchestrator runtime generation "
+                f"{config.agents.orchestrator_runtime_generation} "
+                "(controlled replacement)"
+                if config.agents.orchestrator_runtime_generation > 1
+                else ""
+            )
+        )
+    lines += [
         "",
         f"Stacks ({len(stacks)}):"
         if stacks

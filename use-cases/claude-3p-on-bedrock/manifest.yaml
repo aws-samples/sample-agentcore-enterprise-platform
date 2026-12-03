@@ -10,6 +10,11 @@ summary: >-
 # gateway runs in the platform VPC, read from the networking stack's SSM
 # parameters, so the footprint must include `networking`.
 requires: [networking]
+# With agentcore_tools set, Claude Code and Cowork get the platform's AgentCore
+# Gateway (web search and other targets), so the footprint needs the gateway.
+# deployment.footprint: use-cases then deploys it (with its auth stack) too.
+requires_when:
+  agentcore_tools: [gateway]
 # Stack suffixes this use case adds (full name = <project>-<env>-<suffix>).
 stacks: [uc-claude-3p-on-bedrock]
 # Module exposing build(app, platform_ctx, config). Default: stack.py

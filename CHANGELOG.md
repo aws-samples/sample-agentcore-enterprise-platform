@@ -4,6 +4,18 @@ All notable changes to the accelerator are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- `deployment.footprint: use-cases` deploys only the enabled use cases and the
+  core stacks they need: networking, and the AgentCore Gateway with its auth
+  stack when a use case asks for it. No identity, memory, runtime or
+  observability stacks. Use cases declare optional needs with
+  `requires_when: {<config key>: [<core stack>]}` in `manifest.yaml`;
+  `claude-3p-on-bedrock` asks for the gateway only with `agentcore_tools`.
+  The production-control check, `deploy.sh verify` and the doctor skip what
+  isn't deployed. The use case's setup wizard asks for the footprint and writes a
+  minimal `platform.yaml` when there is none.
+
 ### Changed
 
 - `identity.mode` now defaults per IdP when omitted: `direct` for `entra_id`,

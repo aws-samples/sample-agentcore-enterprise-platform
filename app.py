@@ -33,6 +33,7 @@ from infra_utils.platform_config import (
     gateway_tool_errors,
     load_platform_config,
     migration_production_error,
+    production_controls_in_scope,
     resolve_deployment_mode,
     resolve_synth_region,
     to_env,
@@ -325,6 +326,16 @@ allowed_models = [
     if m.strip()
 ]
 if production_mode:
+    # A use-cases footprint has no runtimes, memory or observability stack, so
+    # only the account, network and (when deployed) gateway controls apply.
+    _production_scope = (
+        production_controls_in_scope(
+            platform_config.deployment.footprint,
+            "gateway" in platform_config.use_case_core_needs(),
+        )
+        if platform_config
+        else None
+    )
     resolved_production_gaps = [
         field
         for field, ready in (
@@ -353,6 +364,7 @@ if production_mode:
             ("observability.alarm_email", bool(alarm_email)),
         )
         if not ready
+        and (_production_scope is None or field.split(" ")[0] in _production_scope)
     ]
     if resolved_production_gaps:
         raise ValueError(
@@ -444,6 +456,19 @@ if is_fed_workload and not (fed and fed.is_complete):
         "Manager under that name."
     )
 
+# deployment.footprint 'use-cases': only the enabled use cases and the core
+# stacks they need (networking, and the gateway with its auth stack when a use
+# case asks for it). expected_stacks() in platform_config is the contract.
+use_case_footprint = bool(
+    platform_config and platform_config.deployment.footprint == "use-cases"
+)
+_use_case_needs = platform_config.use_case_core_needs() if use_case_footprint else set()
+build_agents = not use_case_footprint
+build_gateway = not is_fed_workload and (build_agents or "gateway" in _use_case_needs)
+build_auth = not is_fed_workload and (
+    build_agents or bool({"auth", "gateway"} & _use_case_needs)
+)
+
 # ═══════════════════════════════════════════════════════════════
 # FOUNDATION LAYER
 # ═══════════════════════════════════════════════════════════════
@@ -522,7 +547,7 @@ if enable_security:
 
 # ── Auth (Cognito + federated IdP) — platform side only ──
 auth_stack = None
-if not is_fed_workload:
+if build_auth:
     auth_stack = AuthStack(
         app,
         f"{prefix}-auth",
@@ -575,6 +600,11 @@ if is_fed_workload:
             gateway_token_scopes = f"{fed.m2m_client_id}/.default"
     elif retired_m2m_client_id:
         allowed_clients.append(retired_m2m_client_id)
+elif auth_stack is None:
+    # A use-cases footprint without the gateway: nothing consumes tokens.
+    issuer_url = discovery_url = m2m_client_id = m2m_client_secret_name = ""
+    legacy_m2m_client_secret = None
+    allowed_clients = []
 else:
     issuer_url = auth_stack.issuer_url
     discovery_url = auth_stack.discovery_url
@@ -616,25 +646,27 @@ gateway_scope_env = (
 # Deployed on BOTH sides of a federation: token vaults are account-local, so a
 # workload account needs its own provider (holding the platform M2M
 # credentials) even though the issuer lives in the platform account.
-identity_stack = IdentityStack(
-    app,
-    f"{prefix}-identity",
-    project_name=project,
-    environment=env_name,
-    gateway_m2m_client_id=m2m_client_id,
-    gateway_m2m_client_secret_name=m2m_client_secret_name,
-    gateway_m2m_client_secret=legacy_m2m_client_secret,
-    cognito_discovery_url=discovery_url,
-    google_client_id=google_client_id,
-    google_client_secret_name=google_client_secret_name,
-    github_client_id=github_client_id,
-    github_client_secret_name=github_client_secret_name,
-    notion_client_id=notion_client_id,
-    notion_client_secret_name=notion_client_secret_name,
-    env=cdk_env,
-)
-if auth_stack:
-    identity_stack.add_dependency(auth_stack)
+identity_stack = None
+if build_agents:
+    identity_stack = IdentityStack(
+        app,
+        f"{prefix}-identity",
+        project_name=project,
+        environment=env_name,
+        gateway_m2m_client_id=m2m_client_id,
+        gateway_m2m_client_secret_name=m2m_client_secret_name,
+        gateway_m2m_client_secret=legacy_m2m_client_secret,
+        cognito_discovery_url=discovery_url,
+        google_client_id=google_client_id,
+        google_client_secret_name=google_client_secret_name,
+        github_client_id=github_client_id,
+        github_client_secret_name=github_client_secret_name,
+        notion_client_id=notion_client_id,
+        notion_client_secret_name=notion_client_secret_name,
+        env=cdk_env,
+    )
+    if auth_stack:
+        identity_stack.add_dependency(auth_stack)
 
 # ═══════════════════════════════════════════════════════════════
 # SERVICE LAYER
@@ -645,7 +677,7 @@ if auth_stack:
 # the tenant boundary (actor_id), and account isolation is the strongest wall
 # available. The platform account runs no agents, so it needs no memory.
 memory_stack = None
-if not is_fed_platform:
+if build_agents and not is_fed_platform:
     memory_stack = MemoryStack(
         app,
         f"{prefix}-memory",
@@ -670,7 +702,9 @@ if not is_fed_platform:
 # gateway.tools in platform.yaml decides the targets; without the file the
 # sample-tool default deploys exactly as before.
 if platform_config:
-    _tool_errors = gateway_tool_errors(platform_config.gateway.tools)
+    _tool_errors = gateway_tool_errors(
+        platform_config.gateway.tools, allow_empty=use_case_footprint
+    )
     if _tool_errors:
         raise ValueError("\n".join(_tool_errors))
 tool_configs = (
@@ -678,7 +712,7 @@ tool_configs = (
     if platform_config
     else DEFAULT_TOOL_CONFIGS
 )
-if not is_fed_workload:
+if build_gateway:
     # Cedar ENFORCE denies every tool without a permit; refuse in production,
     # warn in workshop, and refuse ENFORCE with the engine disabled.
     _cedar_errors, _cedar_warnings = cedar_findings(
@@ -692,7 +726,7 @@ if not is_fed_workload:
     if _cedar_errors:
         raise ValueError("\n".join(_cedar_errors))
 gateway_stack = None
-if not is_fed_workload:
+if build_gateway:
     gateway_stack = GatewayStack(
         app,
         f"{prefix}-gateway",
@@ -746,7 +780,7 @@ runtime_network = (
 # Agent pattern selects source directory:
 # AGENT_PATTERN=langgraph-agent ./scripts/deploy.sh deploy --module 6
 runtime_orchestrator = None
-if not is_fed_platform:
+if build_agents and not is_fed_platform:
     runtime_orchestrator = RuntimeStack(
         app,
         f"{prefix}-runtime-orchestrator",
@@ -801,7 +835,7 @@ if not is_fed_platform:
 runtime_code_agent = None
 runtime_research_agent = None
 
-if enable_a2a and not is_fed_platform:
+if build_agents and enable_a2a and not is_fed_platform:
     # Code Agent (A2A protocol)
     runtime_code_agent = RuntimeStack(
         app,
@@ -893,30 +927,32 @@ if runtime_code_agent:
 if runtime_research_agent:
     monitored_resources["runtime-research-agent"] = runtime_research_agent.runtime_arn
 
-obs_stack = ObservabilityStack(
-    app,
-    f"{prefix}-observability",
-    project_name=project,
-    environment=env_name,
-    monitored_resources=monitored_resources,
-    orchestrator_runtime_generation=orchestrator_runtime_generation,
-    enable_traceability=enable_traceability,
-    enable_transaction_search=enable_transaction_search,
-    enable_alarms=enable_alarms,
-    alarm_email=alarm_email,
-    log_retention_days=log_retention_days,
-    retain_data=production_mode,
-    env=cdk_env,
-)
-for _dep in (
-    runtime_orchestrator,
-    gateway_stack,
-    memory_stack,
-    runtime_code_agent,
-    runtime_research_agent,
-):
-    if _dep:
-        obs_stack.add_dependency(_dep)
+obs_stack = None
+if build_agents:
+    obs_stack = ObservabilityStack(
+        app,
+        f"{prefix}-observability",
+        project_name=project,
+        environment=env_name,
+        monitored_resources=monitored_resources,
+        orchestrator_runtime_generation=orchestrator_runtime_generation,
+        enable_traceability=enable_traceability,
+        enable_transaction_search=enable_transaction_search,
+        enable_alarms=enable_alarms,
+        alarm_email=alarm_email,
+        log_retention_days=log_retention_days,
+        retain_data=production_mode,
+        env=cdk_env,
+    )
+    for _dep in (
+        runtime_orchestrator,
+        gateway_stack,
+        memory_stack,
+        runtime_code_agent,
+        runtime_research_agent,
+    ):
+        if _dep:
+            obs_stack.add_dependency(_dep)
 
 # ═══════════════════════════════════════════════════════════════
 # USE CASES (opt-in product integrations)

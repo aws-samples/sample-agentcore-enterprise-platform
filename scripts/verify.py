@@ -95,6 +95,7 @@ def checks_for(
     use_cases: Sequence[str] = (),
     migration: bool = False,
     role: str | None = None,
+    agents: bool = True,
 ) -> list[tuple[str, list[str]]]:
     """Map a footprint onto the tools that verify it. Pure — unit-tested.
 
@@ -103,11 +104,14 @@ def checks_for(
     policies, observability, alarms, use cases) are checked there; memory,
     networking, guardrail-enforcement and runtime checks are skipped.
 
+    `agents` is False for deployment.footprint 'use-cases': no runtimes, so
+    the networking, guardrail and invoke checks (which test agents) are skipped.
+
     `use_cases` are the names of enabled use cases; each contributes its own
     verify.py (CONTRIBUTING_USE_CASES.md), appended after the core checks.
     Paths are relative to scripts/, which is where main() runs every tool."""
     checks: list[tuple[str, list[str]]] = []
-    agents_here = role != "platform"
+    agents_here = role != "platform" and agents
     if "auth" in suffixes:
         # First, deliberately: every later check mints a token through the same
         # issuer, and this one turns an opaque 401 into the IdP-side fix.
@@ -122,7 +126,7 @@ def checks_for(
         checks.append(("networking", ["check_network.py"]))
     if require_guardrails and agents_here:
         checks.append(("guardrail enforcement", ["check_guardrail_enforcement.py"]))
-    if alarms:
+    if alarms and "observability" in suffixes:
         checks.append(("alarms", ["check_alarms.py"]))
     if "runtime-orchestrator" in suffixes and agents_here:
         if migration:
@@ -231,6 +235,7 @@ def main() -> int:
         use_cases,
         migration=config.migration is not None,
         role=role,
+        agents=config.deployment.footprint == "platform",
     )
     print(
         f"Verifying {config.project}/{config.environment} in account {account}",

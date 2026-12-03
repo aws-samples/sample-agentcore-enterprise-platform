@@ -34,6 +34,13 @@ footprint (core stack suffixes like `gateway`, `auth`), and the `stacks` you
 add — which must carry the `uc-` prefix so a contribution can never collide
 with a core stack.
 
+Needs that depend on your own config go under `requires_when`, keyed by a key
+of your config block: `requires_when: {agentcore_tools: [gateway]}` asks for the
+gateway only when that key is set. With `deployment.footprint: use-cases` the
+customer deploys your use case without the agent platform, and only the core
+stacks you require (`networking`, `security`, `auth`, `gateway`) are added; a use
+case that needs anything else is refused there with a message saying so.
+
 ## The rules the tooling enforces
 
 - Nothing deploys unless `platform.yaml` names your use case under

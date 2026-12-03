@@ -20,6 +20,17 @@ and Bedrock:
 
 The platform or cloud team deploys and runs it. Employees only sign in.
 
+## Deploy it on its own, or with the platform
+
+You choose in `platform.yaml` (`deployment.footprint`, the wizard asks):
+
+| | Use case alone (`use-cases`) | With the agent platform (`platform`, the default) |
+|---|---|---|
+| Stacks | Network, the gateway. With `agentcore_tools`: also the AgentCore Gateway and its sign-in (auth) stack | The platform's 6 to 8 stacks, plus the gateway |
+| Platform sample agent, memory, monitoring | Not deployed | Deployed |
+| AgentCore Gateway (web search) | Optional: only with `agentcore_tools` | Always deployed; `agentcore_tools` hands it to Claude |
+| Choose it when | You only want Claude Code and Cowork on Bedrock | You are building on the platform as well |
+
 ## Foundation for the Agentic AI platform
 
 This use case is also the first layer of the EBA Agentic AI platform. Claude
@@ -130,19 +141,26 @@ From the repository root, signed in to the AWS account you deploy to:
 ```bash
 aws sso login --profile <your-profile>
 export AWS_PROFILE=<your-profile>
-./scripts/deploy.sh design --profile greenfield     # only if you have no platform.yaml yet
 .venv/bin/python use-cases/claude-3p-on-bedrock/setup.py
 ```
+
+With no `platform.yaml` yet, the wizard writes a minimal one for this use case
+alone. To start from the whole platform instead, run
+`./scripts/deploy.sh design --profile greenfield` first and answer "no" when the
+wizard asks whether to deploy the use case only.
 
 The wizard asks for each value, stores the Entra client secret in Secrets
 Manager, lets you pick models and teams, and writes `platform.yaml`. It asks
 before it creates or changes anything, and ends with a check that must show
 no FAIL.
 
-To write the file by hand instead, copy the example and replace every value
+To write the file by hand instead, copy an example and replace every value
 marked `CHANGE`:
 
 ```bash
+# this use case alone (add the AgentCore tools by uncommenting the marked blocks)
+cp use-cases/claude-3p-on-bedrock/docs/platform.standalone.example.yaml platform.yaml
+# or with the platform
 cp use-cases/claude-3p-on-bedrock/docs/platform.example.yaml platform.yaml
 ```
 
@@ -159,13 +177,19 @@ NON_INTERACTIVE=1 ./scripts/deploy.sh deploy --stack "agentcore-workshop-dev-net
 
 About 25 minutes the first time. This deploys only the platform network and
 the Claude apps gateway. Replace `agentcore-workshop-dev` if you changed
-`project` or `environment`. To deploy the whole platform too, use
-`./scripts/deploy.sh build`.
+`project` or `environment`.
 
-**With `agentcore_tools`** (the example file has it), the AgentCore Gateway has
-to exist first, because the use case reads its URL when it deploys. Add the
-platform's `auth` and `gateway` stacks to the list. The use case's stack also
-declares the dependency, so the gateway always deploys first:
+**Use case alone** (`deployment.footprint: use-cases`): `./scripts/deploy.sh build`
+deploys exactly the stacks `design` lists, nothing else.
+
+**With the platform** (`footprint: platform`): `build` deploys the whole platform
+too. To deploy only the network and this use case, use the `--stack` command above.
+
+**With `agentcore_tools`**, the AgentCore Gateway has to exist first, because
+the use case reads its URL when it deploys. The use case's stack declares the
+dependency, so the gateway always deploys first. With the use case alone,
+`build` adds the `auth` and `gateway` stacks for you. With the platform and a
+`--stack` list, add them yourself:
 
 ```bash
 NON_INTERACTIVE=1 ./scripts/deploy.sh deploy --stack "agentcore-workshop-dev-networking agentcore-workshop-dev-auth agentcore-workshop-dev-gateway agentcore-workshop-dev-uc-claude-3p-on-bedrock"
@@ -173,6 +197,8 @@ NON_INTERACTIVE=1 ./scripts/deploy.sh deploy --stack "agentcore-workshop-dev-net
 
 If the deployment has no gateway stack, the synth (part of `deploy` and `build`)
 stops with an error that says so. Remove `agentcore_tools` to deploy without it.
+Without `agentcore_tools`, the use case alone needs no sign-in settings other
+than its own Entra application.
 
 ### 4. Check it works
 

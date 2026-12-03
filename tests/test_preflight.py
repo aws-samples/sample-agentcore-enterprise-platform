@@ -116,6 +116,33 @@ def test_preflight_passes_with_read_only_calls(tmp_path: Path, capsys) -> None:
     _assert_read_only_aws_calls(runner.calls)
 
 
+def test_preflight_skips_the_model_check_without_agents(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "platform.yaml"
+    path.write_text(
+        f"""
+project: preflight-test
+environment: dev
+region: us-east-1
+deployment:
+  platform_account: "{ACCOUNT}"
+  footprint: use-cases
+security:
+  networking: true
+use_cases:
+  claude-3p-on-bedrock: {{}}
+""",
+        encoding="utf-8",
+    )
+    runner = FakeRunner()
+
+    result = _preflight(path, runner, tmp_path).run()
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert "deployment.footprint 'use-cases' deploys no agent runtimes" in output
+    assert not any("get-foundation-model" in " ".join(c) for c in runner.calls)
+
+
 def test_preflight_fails_on_missing_secret_without_printing_a_value(
     tmp_path: Path, capsys
 ) -> None:

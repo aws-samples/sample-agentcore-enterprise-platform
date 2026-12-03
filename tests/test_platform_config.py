@@ -533,10 +533,13 @@ def test_app_gates_stacks_by_federated_role():
     src = (REPO / "app.py").read_text()
     assert "is_fed_workload" in src and "is_fed_platform" in src
     assert src.index("federated_role") < src.index("AuthStack(")
-    # auth + gateway skipped in workload accounts
-    assert "if not is_fed_workload:" in src
+    # auth + gateway skipped in workload accounts (build_auth / build_gateway
+    # fold in deployment.footprint, and both still start from the role)
+    assert "build_auth = not is_fed_workload" in src
+    assert "build_gateway = not is_fed_workload" in src
+    assert "if build_auth:" in src and "if build_gateway:" in src
     # runtimes skipped in the platform account
-    assert "if not is_fed_platform:" in src
+    assert "if build_agents and not is_fed_platform:" in src
 
 
 # ── resolve_region: every tool reports on the region the deploy used ──

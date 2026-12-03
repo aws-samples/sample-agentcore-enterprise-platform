@@ -460,6 +460,7 @@ environment: e
 region: eu-west-1
 deployment:
   platform_account: "123456789012"
+  footprint: platform
 security:
   networking: true
 agents:
@@ -494,8 +495,8 @@ def test_regional_model_swap_refused_leaves_platform_yaml_unchanged(
 ):
     w, manifest = _platform_wizard(tmp_path, monkeypatch)
     answers = iter(
-        [True, False]
-    )  # the account is right; the allow-list swap is declined
+        [True, False, False]
+    )  # the account is right; not use-case-only; the allow-list swap is declined
     monkeypatch.setattr(w.ui, "confirm", lambda *a, **k: next(answers, False))
     with pytest.raises(SystemExit, match="same available model"):
         w.step_platform()
@@ -646,3 +647,83 @@ def test_a_valid_catalog_pick_is_kept():
     w.step_models()
     assert [m["bedrock"] for m in w.cfg["models"]] == w.answers["models"]
     assert len({m["id"] for m in w.cfg["models"]}) == 2
+
+
+# ── deployment.footprint: use-cases (this use case without the agent platform) ──
+_BARE = """project: p
+environment: e
+region: eu-west-1
+deployment:
+  platform_account: "123456789012"
+"""
+
+
+def _bare_wizard(tmp_path, monkeypatch, text=_BARE):
+    monkeypatch.setattr(setup, "Aws", _FakeAws)
+    monkeypatch.setattr(setup, "BACKUP_DIR", tmp_path / "bak")
+    monkeypatch.setattr(setup, "ANSWERS_DIR", tmp_path / "answers")
+    (tmp_path / "answers").mkdir()
+    manifest = tmp_path / "platform.yaml"
+    manifest.write_text(text)
+    return setup.Wizard(
+        manifest, setup.UI(False, True), {"region": "eu-west-1"}
+    ), manifest
+
+
+def test_fresh_file_defaults_to_the_use_case_alone(tmp_path, monkeypatch):
+    w, manifest = _bare_wizard(tmp_path, monkeypatch)
+    w.step_platform()
+    raw = yaml.safe_load(manifest.read_text())
+    assert raw["deployment"]["footprint"] == "use-cases"
+    assert raw["security"]["networking"] is True
+    # No question about the platform's own sample agent: there is none.
+    assert "agents" not in raw and w.only
+
+
+def test_an_explicit_platform_footprint_is_kept(tmp_path, monkeypatch):
+    w, manifest = _bare_wizard(tmp_path, monkeypatch, _BARE + "  footprint: platform\n")
+    w.step_platform()
+    assert yaml.safe_load(manifest.read_text())["deployment"]["footprint"] == "platform"
+    assert not w.only
+
+
+def test_gateway_settings_for_the_use_case_alone(tmp_path, monkeypatch):
+    app = "2c3d4e5f-1111-2222-3333-444455556666"
+    w, manifest = _bare_wizard(tmp_path, monkeypatch)
+    w.step_platform()
+    w.cfg = {"oidc": {"tenant_id": "11111111-1111-1111-1111-111111111111"}}
+    w._gateway_settings(app, direct=False)
+    raw = yaml.safe_load(manifest.read_text())
+    assert raw["identity"] == {
+        "idp": "entra_id",
+        "mode": "direct",
+        "tenant_id": "11111111-1111-1111-1111-111111111111",
+        "client_id": app,
+        "client_secret_name": "agentcore/entra-platform",
+    }
+    assert raw["gateway"]["web_search"] == "on"  # eu-west-1 has the connector
+
+
+def test_minimal_manifest_is_a_valid_use_case_only_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("PLATFORM_ALLOW_PLACEHOLDERS", "1")
+    from infra_utils.platform_config import PlatformConfig
+
+    path = tmp_path / "sub" / "platform.yaml"
+    setup.write_minimal_manifest(path)
+    raw = yaml.safe_load(path.read_text())
+    assert raw["deployment"] == {"footprint": "use-cases"}
+    # Not deployable yet (no use case block, no networking), and it says so.
+    with pytest.raises(Exception, match="enable one under use_cases"):
+        PlatformConfig.model_validate(raw)
+
+
+def test_wizard_on_the_minimal_manifest_keeps_the_footprint_under_yes(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "platform.yaml"
+    setup.write_minimal_manifest(path)
+    w, manifest = _bare_wizard(tmp_path, monkeypatch, path.read_text())
+    w.step_platform()
+    raw = yaml.safe_load(manifest.read_text())
+    assert raw["deployment"]["footprint"] == "use-cases"
+    assert raw["security"]["networking"] is True and raw["region"] == "eu-west-1"
