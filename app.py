@@ -996,7 +996,7 @@ if platform_config and platform_config.use_cases:
             _uc_stack = app.node.try_find_child(f"{prefix}-{_suffix}")
             if not isinstance(_uc_stack, cdk.Stack):
                 continue
-            for _req in _manifest.requires:
+            for _req in _manifest.required_stacks(platform_config.use_cases[_uc_name]):
                 _core = app.node.try_find_child(f"{prefix}-{_req}")
                 if isinstance(_core, cdk.Stack):
                     _uc_stack.add_dependency(_core)

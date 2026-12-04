@@ -210,3 +210,45 @@ def test_standalone_example_with_its_optional_blocks_adds_the_gateway():
         "gateway",
         f"uc-{UC}",
     ]
+
+
+def _synth_deps(tmp_path, fixture: str) -> dict:
+    """Stack -> its declared dependencies, from the real app.py (needs aws_cdk)."""
+    import json
+    import os
+    import subprocess
+
+    pytest.importorskip("aws_cdk")
+    env = {
+        **os.environ,
+        "PLATFORM_CONFIG": str(FIXTURES / fixture),
+        "PLATFORM_ALLOW_PLACEHOLDERS": "1",
+        "AGENTCORE_SKIP_AZ_PINNING": "1",
+        "CDK_DEFAULT_ACCOUNT": "111111111111",
+        "CDK_DEFAULT_REGION": "us-east-1",
+        "CDK_OUTDIR": str(tmp_path),
+        "JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION": "1",
+    }
+    subprocess.run(
+        [sys.executable, "app.py"], cwd=REPO, env=env, check=True, capture_output=True
+    )
+    arts = json.loads((tmp_path / "manifest.json").read_text())["artifacts"]
+    return {
+        k: v.get("dependencies", []) for k, v in arts.items() if "dependencies" in v
+    }
+
+
+def test_use_case_alone_deploys_after_networking(tmp_path):
+    deps = _synth_deps(tmp_path, "claude-3p-on-bedrock-standalone.yaml")
+    assert (
+        "agentcore-workshop-dev-networking" in deps[f"agentcore-workshop-dev-uc-{UC}"]
+    )
+
+
+def test_optional_gateway_is_ordered_before_the_use_case(tmp_path):
+    deps = _synth_deps(tmp_path, "claude-3p-on-bedrock-standalone-tools.yaml")
+    uc = deps[f"agentcore-workshop-dev-uc-{UC}"]
+    assert "agentcore-workshop-dev-gateway" in uc
+    assert "agentcore-workshop-dev-networking" in uc
+    # auth deploys first, as the gateway depends on it
+    assert "agentcore-workshop-dev-auth" in deps["agentcore-workshop-dev-gateway"]
