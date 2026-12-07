@@ -90,6 +90,7 @@ Who issues the tokens the platform trusts.
 | Key | Type | Default | Env override | Description |
 |---|---|---|---|---|
 | `security.networking` ✦ | bool | `False` | `ENABLE_NETWORKING` | VPC mode: runtimes in private subnets behind a NAT gateway and VPC endpoints. Adds the `networking` stack; required by migration private dependencies. |
+| `security.vpc_cidr` | str | `'10.0.0.0/16'` | `VPC_CIDR` | Address range of the VPC the `networking` stack creates (a private /16 to /20; the stack carves /24 public and private subnets out of it). Choose it before the first deploy and keep it clear of every network that reaches the platform (VPN, Direct Connect, peered VPCs): changing it later replaces the VPC and everything in it. |
 | `security.cloudtrail_alerting` ✦ | bool | `False` | `ENABLE_SECURITY` | The `security` stack: a CloudTrail trail plus alerting. Needed for `traceability` to fire at all. |
 | `security.resource_policies` | bool | `False` | `ENABLE_RESOURCE_POLICIES` | In-account-only resource policy on the Memory store, with an org deny guard. Needs `org_id`. |
 | `security.egress_filter` | bool | `False` | `ENABLE_EGRESS_FILTER` | Bedrock Guardrail plus an interceptor Lambda on the gateway; masks PII in tool traffic rather than blocking it (docs/SECURITY_CONTROLS.md). |

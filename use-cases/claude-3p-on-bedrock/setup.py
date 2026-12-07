@@ -9,7 +9,8 @@ It covers the AWS-side tasks of docs/walkthrough.md and the platform settings th
 case depends on:
 
   0. platform    Region, account pin, security.networking, a platform model in the Region
-  1. hostname    hostname, DNS mode (customer CNAME or Route 53 private zone), client CIDRs
+  1. hostname    hostname, DNS mode (customer CNAME or Route 53 private zone), client CIDRs,
+                 and another platform VPC range if those overlap the default one
   2. certificate existing ACM cert | NEW ACM public cert (DNS validation) | import | test-only CA
   3. Entra ID    tenant, app, email domains; prints the portal checklist; optional read-only
                  check of the app registration with the Azure CLI (az)
@@ -47,11 +48,15 @@ import yaml
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
+from infra_utils.platform_config import (
+    VPC_CIDR_DEFAULT,
+    parse_vpc_cidr,
+    private_subnet_cidrs,
+)
+
 USE_CASE = "claude-3p-on-bedrock"
-PLATFORM_VPC = ipaddress.ip_network(
-    "10.0.0.0/16"
-)  # fixed by the networking stack today
-DEFAULT_TRUSTED_PROXIES = ["10.0.2.0/24", "10.0.3.0/24"]
+# Candidates offered when the corporate networks clash with the platform VPC.
+VPC_CIDR_SUGGESTIONS = ["172.20.0.0/16", "10.200.0.0/16", "192.168.0.0/16"]
 STABLE_URL = "https://downloads.claude.ai/claude-code-releases/stable"
 ANSWERS_DIR = Path.home() / ".claude-3p-on-bedrock"
 # Backups of platform.yaml live here, not next to it: a .bak in the repository
@@ -195,10 +200,22 @@ def is_public_name(hostname: str) -> bool:
     return not hostname.lower().rstrip(".").endswith(_INTERNAL_SUFFIXES)
 
 
-def overlaps_platform_vpc(cidrs: list[str]) -> list[str]:
-    return [
-        c for c in cidrs if ipaddress.ip_network(c, strict=False).overlaps(PLATFORM_VPC)
-    ]
+def platform_vpc(raw: dict | None) -> str:
+    """The platform VPC range in platform.yaml (security.vpc_cidr), or the default."""
+    return str(((raw or {}).get("security") or {}).get("vpc_cidr") or VPC_CIDR_DEFAULT)
+
+
+def overlaps_platform_vpc(cidrs: list[str], vpc: str = VPC_CIDR_DEFAULT) -> list[str]:
+    net = ipaddress.ip_network(vpc)
+    return [c for c in cidrs if ipaddress.ip_network(c, strict=False).overlaps(net)]
+
+
+def suggest_vpc_cidr(client_cidrs: list[str]) -> str:
+    """The first candidate range that doesn't overlap the networks developers use."""
+    for cand in VPC_CIDR_SUGGESTIONS:
+        if not overlaps_platform_vpc(client_cidrs, cand):
+            return cand
+    return ""
 
 
 def best_public_zone(hostname: str, zones: list[dict]) -> dict | None:
@@ -365,6 +382,17 @@ def set_nested_scalar(
         else f"  {key}: {value}{tail}\n" + body
     )
     return text[: m.start(2)] + new_body + text[m.end(2) :]
+
+
+def put_nested_scalar(
+    text: str, parent: str, key: str, value: str, comment: str = ""
+) -> str:
+    """set_nested_scalar, appending a new `parent:` block when the file has none."""
+    out = set_nested_scalar(text, parent, key, value, comment)
+    if out is not None:
+        return out
+    tail = f"   # {comment}" if comment else ""
+    return text.rstrip("\n") + f"\n\n{parent}:\n  {key}: {value}{tail}\n"
 
 
 # ── terminal interaction ─────────────────────────────────────────────────────
@@ -558,7 +586,7 @@ class Wizard:
             print(
                 "  The gateway runs inside the platform's private network (VPC), so this use case\n"
                 "  needs security.networking: true. With it, the deployment includes the EBA\n"
-                "  networking stack (<project>-<env>-networking): a VPC 10.0.0.0/16 with private\n"
+                f"  networking stack (<project>-<env>-networking): a VPC {platform_vpc(self.raw)} with private\n"
                 "  subnets, a NAT gateway and VPC endpoints (a few USD per day). This only adds the\n"
                 "  stack to platform.yaml; nothing is created until you deploy."
             )
@@ -680,21 +708,70 @@ class Wizard:
                     f"{broad} are too broad (wider than /{gc.MIN_CLIENT_PREFIX}): "
                     "list the networks developers connect from"
                 )
-            clash = overlaps_platform_vpc(items)
-            return (
-                f"{clash} overlap the platform VPC {PLATFORM_VPC} (see docs/walkthrough.md: Connect the corporate network)"
-                if clash
-                else None
-            )
+            return None
 
         conf["client_cidrs"] = self.ui.ask_list(
             "Networks developers connect from, comma-separated CIDRs (e.g. 172.16.0.0/16)",
             self.answers.get("client_cidrs"),
             cidrs_ok,
         )
-        conf["trusted_proxies"] = self.default_for(
-            "trusted_proxies", DEFAULT_TRUSTED_PROXIES
-        )
+        self._platform_network(conf["client_cidrs"])
+
+    def _platform_network(self, client_cidrs: list[str]) -> None:
+        """The platform VPC must not overlap the networks developers connect from.
+
+        If it does, ask for another VPC range and write it to platform.yaml
+        (security.vpc_cidr). trusted_proxies is not asked: the stack derives it from
+        the VPC range, and a stale explicit one is dropped."""
+        vpc = platform_vpc(self.raw)
+        clash = overlaps_platform_vpc(client_cidrs, vpc)
+        if clash:
+            print(
+                f"\n  ! {clash} overlap the platform VPC {vpc}: traffic to them would stay\n"
+                "    inside the VPC. Pick a different range for the VPC. Do this before the first\n"
+                "    deploy: changing it later replaces the VPC and everything in it."
+            )
+            given = self.answers.get("vpc_cidr")
+            if not (self.ui.interactive or given):
+                raise SystemExit(
+                    "stopped: client_cidrs overlap the platform VPC. Set security.vpc_cidr in "
+                    "platform.yaml, or put vpc_cidr in the --answers file, then run again."
+                )
+
+            def vpc_ok(v: str) -> str | None:
+                try:
+                    parse_vpc_cidr(v)
+                except ValueError as e:
+                    return str(e)
+                bad = overlaps_platform_vpc(client_cidrs, v)
+                return f"{bad} overlap {v}" if bad else None
+
+            vpc = parse_vpc_cidr(
+                self.ui.ask(
+                    "Platform VPC range (a private /16 to /20)",
+                    given or suggest_vpc_cidr(client_cidrs) or None,
+                    vpc_ok,
+                )
+            )
+            vpc = str(vpc)
+            self._write_if_changed(
+                put_nested_scalar(
+                    self.text,
+                    "security",
+                    "vpc_cidr",
+                    vpc,
+                    "the platform VPC; must not overlap client_cidrs",
+                ),
+                "platform VPC range",
+            )
+        else:
+            print(f"  platform VPC {vpc}: no overlap with the networks above")
+        explicit = self.existing.get("trusted_proxies") or []
+        net = ipaddress.ip_network(vpc)
+        if explicit and all(ipaddress.ip_network(p).subnet_of(net) for p in explicit):
+            self.cfg["trusted_proxies"] = explicit
+        else:
+            self.cfg.pop("trusted_proxies", None)
 
     # 2 ─────────────────────────────────────────────────────────────────────
     def step_certificate(self) -> None:
@@ -1453,6 +1530,14 @@ def check(manifest: Path) -> int:
     if block is None:
         record_result("FAIL", f"use_cases.{USE_CASE} missing in {manifest}")
         return 1
+    vpc = platform_vpc(raw)
+    block = dict(block)
+    if "trusted_proxies" not in block:
+        # stack.py derives them from the VPC range; validate the block as it will be built.
+        try:
+            block["trusted_proxies"] = private_subnet_cidrs(vpc)
+        except ValueError:
+            pass  # reported below as an invalid VPC range
     try:
         cfg = gc.load(block)
         record_result("PASS", "use-case block valid")
@@ -1482,12 +1567,26 @@ def check(manifest: Path) -> int:
         "PASS" if (raw.get("security") or {}).get("networking") else "FAIL",
         "security.networking on",
     )
-    clash = overlaps_platform_vpc(cfg.client_cidrs)
-    record_result(
-        "FAIL" if clash else "PASS",
-        f"client_cidrs vs platform VPC {PLATFORM_VPC}"
-        + (f": overlap {clash}" if clash else ""),
-    )
+    try:
+        parse_vpc_cidr(vpc)
+        clash = overlaps_platform_vpc(cfg.client_cidrs, vpc)
+        record_result(
+            "FAIL" if clash else "PASS",
+            f"client_cidrs vs platform VPC {vpc}"
+            + (f": overlap {clash} (set security.vpc_cidr)" if clash else ""),
+        )
+        outside = [
+            p
+            for p in cfg.trusted_proxies
+            if not ipaddress.ip_network(p).subnet_of(ipaddress.ip_network(vpc))
+        ]
+        if outside:
+            record_result(
+                "FAIL",
+                f"trusted_proxies {outside} are outside the platform VPC {vpc}: remove them",
+            )
+    except ValueError as e:
+        record_result("FAIL", str(e))
     try:
         cert = aws.client("acm").describe_certificate(
             CertificateArn=cfg.certificate_arn

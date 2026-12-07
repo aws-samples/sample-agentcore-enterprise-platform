@@ -646,3 +646,85 @@ def test_a_valid_catalog_pick_is_kept():
     w.step_models()
     assert [m["bedrock"] for m in w.cfg["models"]] == w.answers["models"]
     assert len({m["id"] for m in w.cfg["models"]}) == 2
+
+
+# ── the platform VPC range (security.vpc_cidr) ───────────────────────────────
+def test_platform_vpc_is_read_from_the_file_or_defaults():
+    assert setup.platform_vpc({}) == "10.0.0.0/16"
+    assert setup.platform_vpc({"security": {"networking": True}}) == "10.0.0.0/16"
+    assert setup.platform_vpc({"security": {"vpc_cidr": "172.20.0.0/16"}}) == (
+        "172.20.0.0/16"
+    )
+
+
+def test_overlap_is_checked_against_the_given_range():
+    assert setup.overlaps_platform_vpc(["172.20.4.0/22"], "172.20.0.0/16") == [
+        "172.20.4.0/22"
+    ]
+    assert setup.overlaps_platform_vpc(["172.20.4.0/22"]) == []  # default 10.0.0.0/16
+
+
+def test_suggestion_avoids_the_networks_developers_use():
+    assert setup.suggest_vpc_cidr(["10.0.5.0/24"]) == "172.20.0.0/16"
+    assert setup.suggest_vpc_cidr(["172.16.0.0/12"]) == "10.200.0.0/16"
+    assert setup.suggest_vpc_cidr(["10.0.0.0/8", "172.16.0.0/12"]) == "192.168.0.0/16"
+    assert (
+        setup.suggest_vpc_cidr(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]) == ""
+    )
+
+
+def _vpc_wizard(tmp_path, monkeypatch, answers=None, existing=None, text=_PINNED):
+    w, manifest = _platform_wizard(tmp_path, monkeypatch)
+    manifest.write_text(text)
+    w.text, w.raw = text, yaml.safe_load(text)
+    w.answers = answers or {}
+    w.existing = existing or {}
+    w.cfg = {}
+    return w, manifest
+
+
+def test_no_clash_keeps_the_range_and_leaves_trusted_proxies_to_the_stack(
+    tmp_path, monkeypatch
+):
+    w, manifest = _vpc_wizard(tmp_path, monkeypatch)
+    w._platform_network(["172.16.0.0/22"])
+    assert manifest.read_text() == _PINNED
+    assert "trusted_proxies" not in w.cfg  # derived from the VPC range at synth
+
+
+def test_a_clash_asks_for_another_range_and_writes_it(tmp_path, monkeypatch):
+    w, manifest = _vpc_wizard(tmp_path, monkeypatch, {"vpc_cidr": "172.20.0.0/16"})
+    w._platform_network(["10.0.5.0/24"])
+    assert (
+        yaml.safe_load(manifest.read_text())["security"]["vpc_cidr"] == "172.20.0.0/16"
+    )
+    assert yaml.safe_load(manifest.read_text())["security"]["networking"] is True
+
+
+def test_a_clash_without_an_answer_stops_instead_of_guessing(tmp_path, monkeypatch):
+    # Non-interactive: changing the VPC range replaces the VPC, so never silently.
+    w, manifest = _vpc_wizard(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit, match="Set security.vpc_cidr"):
+        w._platform_network(["10.0.5.0/24"])
+    assert manifest.read_text() == _PINNED
+
+
+def test_an_answer_that_still_overlaps_is_refused(tmp_path, monkeypatch):
+    w, _ = _vpc_wizard(tmp_path, monkeypatch, {"vpc_cidr": "10.0.0.0/16"})
+    with pytest.raises(SystemExit, match="no answer|overlap"):
+        w._platform_network(["10.0.5.0/24"])
+
+
+def test_explicit_trusted_proxies_are_kept_only_while_inside_the_vpc(
+    tmp_path, monkeypatch
+):
+    inside = {"trusted_proxies": ["10.0.2.0/24", "10.0.3.0/24"]}
+    w, _ = _vpc_wizard(tmp_path, monkeypatch, existing=inside)
+    w._platform_network(["172.16.0.0/22"])
+    assert w.cfg["trusted_proxies"] == ["10.0.2.0/24", "10.0.3.0/24"]
+    # The VPC moved: the old ones would be wrong, so they are dropped and derived.
+    moved = _PINNED.replace("security:\n", "security:\n  vpc_cidr: 172.20.0.0/16\n")
+    (tmp_path / "moved").mkdir()
+    w, _ = _vpc_wizard(tmp_path / "moved", monkeypatch, existing=inside, text=moved)
+    w._platform_network(["192.168.0.0/22"])
+    assert "trusted_proxies" not in w.cfg

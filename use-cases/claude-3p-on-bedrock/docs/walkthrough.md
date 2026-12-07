@@ -34,10 +34,12 @@ The setup wizard asks for the values these tasks produce:
 **Who: network team.** Laptops reach the gateway only over your private
 network, never over the internet.
 
-1. **Check the address plan.** The platform network is `10.0.0.0/16`
-   (private subnets `10.0.2.0/24` and `10.0.3.0/24`), and this can't be
-   changed in `platform.yaml` today. If your corporate network already uses
-   `10.0.0.0/16`, stop and talk to the platform owners before the first deploy.
+1. **Check the address plan.** The platform network is `10.0.0.0/16` by default
+   (private subnets `10.0.2.0/24` and `10.0.3.0/24`). Set `security.vpc_cidr` in
+   `platform.yaml` to another private `/16` to `/20` if your corporate network
+   already uses it (the setup wizard offers one when your ranges overlap). Decide
+   before the first deploy: changing it later replaces the VPC. Below,
+   `10.0.0.0/16` stands for whatever range you chose.
 2. **Connect the networks** with AWS Site-to-Site VPN, a Transit Gateway or
    Direct Connect, attached to the platform VPC. Its ID is in SSM at
    `/<project>/<env>/networking/vpc-id` once the network is deployed.

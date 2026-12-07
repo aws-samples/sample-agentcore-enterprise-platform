@@ -204,8 +204,11 @@ see **[Change models, teams and settings](docs/changes.md)**. Most changes are a
 
 ## Known limitations
 
-- **Fixed platform network.** The platform VPC is `10.0.0.0/16`. Your
-  corporate ranges must not overlap it. See
+- **Pick the platform network before the first deploy.** The platform VPC is
+  `10.0.0.0/16` unless you set `security.vpc_cidr` in `platform.yaml` (a private
+  `/16` to `/20`). Your corporate ranges must not overlap it: the wizard and the
+  synth stop and tell you. Changing the range after the first deploy replaces the
+  VPC and everything in it, so decide it up front. See
   [Connect the corporate network](docs/walkthrough.md#connect-the-corporate-network).
 - **IPv4 only, and not too wide.** `client_cidrs` accepts IPv4 ranges only,
   because sign-in breaks behind an internal dual-stack load balancer, and
@@ -271,7 +274,7 @@ use_cases:
     hostname: claude.corp.example.com
     certificate_arn: arn:aws:acm:eu-west-1:111122223333:certificate/...
     client_cidrs: [172.16.0.0/16]        # corporate ranges developers connect from
-    trusted_proxies: [10.0.2.0/24, 10.0.3.0/24]   # the platform's private subnets
+    # trusted_proxies: left out, derived from the platform VPC range (security.vpc_cidr)
     oidc:
       tenant_id: <directory (tenant) id>
       client_id: <application (client) id>
@@ -321,8 +324,9 @@ use_cases:
 | `retain` | `false` | Keep the database, secrets, images and logs when the stack is deleted |
 | `log_retention_days` | `90` | 30, 90, 180 or 365 |
 
-`trusted_proxies` must be the platform's private subnets (`10.0.2.0/24` and
-`10.0.3.0/24` with the default network). The full schema is in
-`gateway/config.py`.
+`trusted_proxies` are the platform's private subnets. Leave the key out: the
+stack derives them from `security.vpc_cidr` (`10.0.2.0/24` and `10.0.3.0/24` for
+the default `10.0.0.0/16`). If you set it, every entry must be inside the VPC.
+The full schema is in `gateway/config.py`.
 
 </details>

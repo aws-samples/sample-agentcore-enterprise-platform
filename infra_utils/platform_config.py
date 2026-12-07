@@ -1401,8 +1401,59 @@ class CedarConfig(BaseModel):
     mode: Literal["LOG_ONLY", "ENFORCE"] = "LOG_ONLY"
 
 
+VPC_CIDR_DEFAULT = "10.0.0.0/16"
+# RFC 1918 plus the carrier-grade NAT block AWS also accepts for a VPC.
+_VPC_RANGES = tuple(
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+)
+# The network stack makes one /24 public and one /24 private subnet per AZ, so a
+# /20 (16 subnets) covers up to 8 AZs and a /16 leaves room to grow.
+VPC_CIDR_MIN_PREFIX, VPC_CIDR_MAX_PREFIX = 16, 20
+
+
+def parse_vpc_cidr(value: str) -> ipaddress.IPv4Network:
+    """The platform VPC range, or ValueError saying what is wrong with it."""
+    try:
+        net = ipaddress.ip_network(str(value), strict=True)
+    except ValueError as e:
+        raise ValueError(f"security.vpc_cidr {value!r}: {e}") from None
+    if net.version != 4:
+        raise ValueError(f"security.vpc_cidr {value!r}: IPv4 only")
+    if not any(net.subnet_of(r) for r in _VPC_RANGES):
+        raise ValueError(
+            f"security.vpc_cidr {value!r} is not a private range: use 10.0.0.0/8, "
+            "172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10"
+        )
+    if not VPC_CIDR_MIN_PREFIX <= net.prefixlen <= VPC_CIDR_MAX_PREFIX:
+        raise ValueError(
+            f"security.vpc_cidr {value!r}: use a /{VPC_CIDR_MIN_PREFIX} to "
+            f"/{VPC_CIDR_MAX_PREFIX} (the network stack carves /24 subnets out of it)"
+        )
+    return net
+
+
+def private_subnet_cidrs(vpc_cidr: str, az_count: int = 2) -> list[str]:
+    """The private subnets the network stack creates in `vpc_cidr`.
+
+    CDK allocates the /24 subnets in declaration order: the public subnet of
+    each AZ first, then the private one. tests/test_vpc_cidr.py synthesizes the
+    stack and checks this against the real template."""
+    base = parse_vpc_cidr(vpc_cidr)
+    subnets = list(base.subnets(new_prefix=24))
+    if len(subnets) < 2 * az_count:
+        raise ValueError(
+            f"security.vpc_cidr {vpc_cidr!r} is too small for {az_count} AZs"
+        )
+    return [str(s) for s in subnets[az_count : 2 * az_count]]
+
+
 class SecurityConfig(BaseModel):
     networking: bool = False  # VPC mode for the runtimes
+    # The VPC's address range. Pick it before the first deploy: changing it later
+    # replaces the VPC and everything in it. It must not overlap the networks
+    # that reach the platform (VPN, Direct Connect, peered VPCs).
+    vpc_cidr: str = VPC_CIDR_DEFAULT
     cloudtrail_alerting: bool = False  # the security stack (trail + alerting)
     resource_policies: bool = False
     egress_filter: bool = False
@@ -1430,6 +1481,11 @@ class SecurityConfig(BaseModel):
             if env_org and (not current or _SENTINEL_RE.search(current)):
                 data = {**data, "org_id": env_org}
         return data
+
+    @field_validator("vpc_cidr")
+    @classmethod
+    def _vpc_cidr_shape(cls, v: str) -> str:
+        return str(parse_vpc_cidr(v))
 
     @field_validator("org_id")
     @classmethod
@@ -2897,6 +2953,7 @@ def apply_environment_overrides(
         "MODEL_ID": ("agents", "model_id"),
         "CEDAR_MODE": ("security", "cedar", "mode"),
         "ORG_ID": ("security", "org_id"),
+        "VPC_CIDR": ("security", "vpc_cidr"),
         "ALARM_EMAIL": ("observability", "alarm_email"),
     }
     for key, path in scalar_paths.items():
@@ -3024,6 +3081,7 @@ def _base_env(config: PlatformConfig) -> dict[str, str]:
         "LTM_RELEVANCE_SCORE": str(config.agents.memory.relevance_score),
         "ENABLE_WEB_SEARCH": str(config.web_search_enabled).lower(),
         "ENABLE_NETWORKING": str(config.security.networking).lower(),
+        "VPC_CIDR": config.security.vpc_cidr,
         "ENABLE_SECURITY": str(config.security.cloudtrail_alerting).lower(),
         "ENABLE_RESOURCE_POLICIES": str(config.security.resource_policies).lower(),
         "ENABLE_EGRESS_FILTER": str(config.security.egress_filter).lower(),
@@ -3864,6 +3922,8 @@ def design_plan(config: PlatformConfig, account: str = "") -> list[str]:
     ]
     lines += [f"  {s}" for s in stacks]
 
+    if config.security.networking:
+        lines += ["", f"Network: VPC {config.security.vpc_cidr}"]
     on = [
         name
         for name, flag in (

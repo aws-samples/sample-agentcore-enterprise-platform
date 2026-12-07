@@ -4,6 +4,20 @@ All notable changes to the accelerator are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- `security.vpc_cidr` sets the platform VPC's address range (a private `/16` to
+  `/20`; default `10.0.0.0/16`, so nothing changes unless you set it). The
+  `networking` stack and `VPC_CIDR` follow it. Choose it before the first deploy:
+  changing it later replaces the VPC and everything in it.
+- Use cases get `vpc_cidr` and `private_subnet_cidrs` in their build context. The
+  `claude-3p-on-bedrock` use case now derives the gateway's `trusted_proxies` from
+  the VPC range when the key is left out (an explicit value must lie inside the
+  VPC), and refuses `client_cidrs` that overlap the VPC at synth with the fix named.
+  Its setup wizard offers another VPC range when your networks overlap. Leaving
+  `trusted_proxies` out used to mean no trusted proxies; it now means the
+  platform's private subnets.
+
 ### Fixed
 
 - A fresh deploy of `claude-3p-on-bedrock` no longer hangs for an hour on the
