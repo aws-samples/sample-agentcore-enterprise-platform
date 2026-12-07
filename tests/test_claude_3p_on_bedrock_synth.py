@@ -135,3 +135,38 @@ def test_agentcore_tools_deploy_after_the_platform_gateway():
 def test_agentcore_tools_without_a_gateway_stack_fail_at_synth():
     with pytest.raises(ValueError, match="needs the platform's gateway stack"):
         _build(_AGENTCORE, gateway=False)
+
+
+def test_every_build_trigger_handler_exists(template):
+    # PR #165 renamed build_trigger_lambda.handler to on_event/is_complete and the
+    # use case kept the old name: every fresh deploy then hung on the image build
+    # for an hour (Runtime.HandlerNotFound). Check the handlers against the module.
+    import importlib
+
+    sys.path.insert(0, str(REPO / "infra_utils"))
+    mod = importlib.import_module("build_trigger_lambda")
+    handlers = [
+        r["Properties"]["Handler"]
+        for r in template.find_resources("AWS::Lambda::Function").values()
+        if r["Properties"].get("Handler", "").startswith("build_trigger_lambda.")
+    ]
+    assert sorted(handlers) == [
+        "build_trigger_lambda.is_complete",
+        "build_trigger_lambda.on_event",
+    ]
+    for h in handlers:
+        assert callable(getattr(mod, h.split(".", 1)[1], None)), h
+
+
+def test_image_build_is_a_provider_resource(template):
+    # The waiter must outlast CodeBuild's own timeout, like the runtime stacks'.
+    spec = importlib.util.spec_from_file_location("c3p_stack_consts", UC / "stack.py")
+    consts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(consts)
+    assert consts.BUILD_WAIT_TIMEOUT_MINUTES > consts.BUILD_TIMEOUT_MINUTES
+    builds = [
+        k
+        for k in template.find_resources("AWS::CloudFormation::CustomResource")
+        if k.startswith("ImageBuild")
+    ]
+    assert len(builds) == 1 and builds[0].startswith("ImageBuildProvider")

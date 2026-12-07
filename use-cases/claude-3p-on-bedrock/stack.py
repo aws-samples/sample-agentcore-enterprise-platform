@@ -53,10 +53,15 @@ from aws_cdk import aws_route53_targets as r53_targets
 from aws_cdk import aws_s3_assets as s3_assets
 from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_ssm as ssm
+from aws_cdk import custom_resources as cr
 from constructs import Construct
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+# CodeBuild's image build limit, and the Provider waiter's total timeout, which
+# must cover it (the same pair as stacks/runtime_stack.py).
+BUILD_TIMEOUT_MINUTES = 30
+BUILD_WAIT_TIMEOUT_MINUTES = 35
 USE_CASE = "claude-3p-on-bedrock"
 
 # Release verification (code.claude.com/docs/en/setup#binary-integrity-and-code-signing).
@@ -250,7 +255,7 @@ class Claude3pOnBedrockStack(cdk.Stack):
                 privileged=True,
                 compute_type=codebuild.ComputeType.SMALL,
             ),
-            timeout=cdk.Duration.minutes(30),
+            timeout=cdk.Duration.minutes(BUILD_TIMEOUT_MINUTES),
             build_spec=codebuild.BuildSpec.from_object(_buildspec()),
         )
         repo.grant_pull_push(build)
@@ -262,26 +267,50 @@ class Claude3pOnBedrockStack(cdk.Stack):
             )
         )
         source.grant_read(build)
-        # Same build-waiter custom resource the runtime stacks use.
+        # The build waiter the runtime stacks use: infra_utils/build_trigger_lambda's
+        # on_event starts the build, the Provider framework polls is_complete.
+        trigger_code = _lambda.Code.from_asset(str(REPO_ROOT / "infra_utils"))
         trigger = _lambda.Function(
             self,
             "BuildTrigger",
             runtime=_lambda.Runtime.PYTHON_3_13,
-            handler="build_trigger_lambda.handler",
-            code=_lambda.Code.from_asset(str(REPO_ROOT / "infra_utils")),
-            timeout=cdk.Duration.minutes(15),
+            handler="build_trigger_lambda.on_event",
+            code=trigger_code,
+            timeout=cdk.Duration.minutes(1),
             memory_size=256,
         )
-        trigger.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["codebuild:StartBuild", "codebuild:BatchGetBuilds"],
-                resources=[build.project_arn],
-            )
+        wait = _lambda.Function(
+            self,
+            "BuildWait",
+            runtime=_lambda.Runtime.PYTHON_3_13,
+            handler="build_trigger_lambda.is_complete",
+            code=trigger_code,
+            timeout=cdk.Duration.minutes(1),
+            memory_size=256,
         )
+        for fn in (trigger, wait):
+            fn.add_to_role_policy(
+                iam.PolicyStatement(
+                    actions=["codebuild:StartBuild", "codebuild:BatchGetBuilds"],
+                    resources=[build.project_arn],
+                )
+            )
+        provider = cr.Provider(
+            self,
+            "BuildProvider",
+            on_event_handler=trigger,
+            is_complete_handler=wait,
+            query_interval=cdk.Duration.seconds(30),
+            total_timeout=cdk.Duration.minutes(BUILD_WAIT_TIMEOUT_MINUTES),
+        )
+        # New logical id on purpose: CloudFormation refuses to change a custom
+        # resource's service token, so the Provider-backed resource replaces the
+        # old direct-Lambda "ImageBuild". That one's Delete goes straight to
+        # BuildTrigger, and on_event's legacy branch answers it.
         image_build = cdk.CustomResource(
             self,
-            "ImageBuild",
-            service_token=trigger.function_arn,
+            "ImageBuildProvider",
+            service_token=provider.service_token,
             properties={
                 "ProjectName": build.project_name,
                 "SourceHash": image_tag,  # changes → CloudFormation update → new build

@@ -4,6 +4,15 @@ All notable changes to the accelerator are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- A fresh deploy of `claude-3p-on-bedrock` no longer hangs for an hour on the
+  gateway image build. PR #165 renamed the build Lambda's entry points to
+  `on_event` / `is_complete` and the use case kept the old `handler`, so the
+  trigger failed with `Runtime.HandlerNotFound` and CloudFormation waited for its
+  custom-resource timeout. The use case now uses the same Provider-based build
+  waiter as the runtime stacks.
+
 ### Changed
 
 - `identity.mode` now defaults per IdP when omitted: `direct` for `entra_id`,
