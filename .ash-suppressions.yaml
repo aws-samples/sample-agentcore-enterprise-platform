@@ -53,3 +53,7 @@ suppressions:
     path: "use-cases/claude-3p-on-bedrock/stack.py"
     reason: "the same public key fingerprint (RELEASE_KEY_FPR); also marked gitleaks:allow inline"
     expiration: "2027-05-31"
+  - rule_id: "SECRET-SECRET-KEYWORD"
+    path: "use-cases/claude-3p-on-bedrock/docs/platform.example.yaml"
+    reason: "client_secret_name values are Secrets Manager names (agentcore/entra-platform, claude-3p/entra-oidc), no secret values"
+    expiration: "2027-05-31"

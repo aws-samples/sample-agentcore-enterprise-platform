@@ -25,7 +25,7 @@ Off by default.
 
 | Resource | Details |
 |---|---|
-| VPC | `10.0.0.0/16`, max 2 AZs, 1 NAT gateway (one per AZ in production mode) |
+| VPC | `security.vpc_cidr` (default `10.0.0.0/16`), max 2 AZs, 1 NAT gateway (one per AZ in production mode) |
 | Flow logs | Production mode only: all traffic to `/aws/vpc/<prefix>-flow-logs`, retention from `log_retention_days` |
 | Subnets | One public + one private (`PRIVATE_WITH_EGRESS`) `/24` per AZ |
 | Runtime security group | No inbound rules; egress limited to TCP 443 (every dependency — Bedrock, AgentCore, Secrets Manager, ECR, CloudWatch Logs — is HTTPS) |
@@ -40,11 +40,11 @@ Off by default.
 | Key (platform.yaml) | Env var | Default | Effect |
 |---|---|---|---|
 | `security.networking` | `ENABLE_NETWORKING` | `false` | Creates the stack and puts runtimes in VPC mode |
+| `security.vpc_cidr` | `VPC_CIDR` | `10.0.0.0/16` | The VPC range: a private `/16` to `/20`. Pick it before the first deploy and keep it clear of every network that reaches the platform; changing it later replaces the VPC and everything in it |
 | `security.org_id` | `ORG_ID` | *(empty)* | Renders the org-scoped endpoint policy; **without it the AgentCore endpoint is created with no policy at all** |
 
-The CIDR (`10.0.0.0/16`) and `enable_vpc_endpoints=True` are constructor
-parameters that `app.py` does not expose as flags — changing them means
-editing `app.py`.
+`enable_vpc_endpoints=True` is a constructor parameter that `app.py` does not
+expose as a flag — changing it means editing `app.py`.
 
 ## How runtimes opt in
 

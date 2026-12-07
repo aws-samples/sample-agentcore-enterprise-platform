@@ -26,6 +26,7 @@ import sys
 import aws_cdk as cdk
 
 from infra_utils.platform_config import (
+    VPC_CIDR_DEFAULT,
     PlatformConfig,
     apply_environment_overrides,
     cedar_findings,
@@ -33,6 +34,8 @@ from infra_utils.platform_config import (
     gateway_tool_errors,
     load_platform_config,
     migration_production_error,
+    parse_vpc_cidr,
+    private_subnet_cidrs,
     resolve_deployment_mode,
     resolve_synth_region,
     to_env,
@@ -41,7 +44,7 @@ from stacks.auth_stack import AuthStack
 from stacks.gateway_stack import DEFAULT_TOOL_CONFIGS, GatewayStack
 from stacks.identity_stack import IdentityStack
 from stacks.memory_stack import MemoryStack
-from stacks.networking_stack import NetworkingStack
+from stacks.networking_stack import DEFAULT_MAX_AZS, NetworkingStack
 from stacks.observability_stack import ObservabilityStack
 from stacks.runtime_stack import RuntimeStack
 from stacks.security_stack import SecurityStack
@@ -120,6 +123,9 @@ if production_mode and _manifest_mode != "production":
 
 # Feature flags
 enable_networking = cfg("enable_networking", "ENABLE_NETWORKING", "false") == "true"
+# The VPC range (platform.yaml security.vpc_cidr). Validated here too, because a
+# -c vpc_cidr or $VPC_CIDR bypasses the manifest's own check.
+vpc_cidr = str(parse_vpc_cidr(cfg("vpc_cidr", "VPC_CIDR", VPC_CIDR_DEFAULT)))
 enable_security = cfg("enable_security", "ENABLE_SECURITY", "false") == "true"
 enable_a2a = cfg("enable_a2a", "ENABLE_A2A", "true") == "true"
 
@@ -492,6 +498,7 @@ if enable_networking and not is_fed_platform:
         f"{prefix}-networking",
         project_name=project,
         environment=env_name,
+        vpc_cidr=vpc_cidr,
         enable_vpc_endpoints=True,
         org_id=org_id,
         migration_private_dependencies=migration_private_dependencies,
@@ -940,6 +947,16 @@ if platform_config and platform_config.use_cases:
         "ssm_prefix": f"/{project}/{env_name}",
         "region": region,
         "cdk_env": cdk_env,
+        # The platform VPC, for use cases that open a network path to it or
+        # trust its subnets. Empty when the deployment has no networking stack.
+        "vpc_cidr": vpc_cidr if networking_stack else "",
+        "private_subnet_cidrs": (
+            private_subnet_cidrs(
+                vpc_cidr, len(networking_azs) if networking_azs else DEFAULT_MAX_AZS
+            )
+            if networking_stack
+            else []
+        ),
     }
     for _uc_name in sorted(platform_config.use_cases):
         _manifest = _manifests[_uc_name]

@@ -362,7 +362,7 @@ class Claude3pConfig(_Strict):
     # CIDRs of the subnets the internal ALB is in (the platform VPC's private
     # subnets). Lets the gateway resolve real client IPs from X-Forwarded-For
     # for per-IP rate limits and audit. If wrong, every client looks like the
-    # ALB: keep it in sync with the platform VPC layout.
+    # ALB. Left out, stack.py derives them from the platform's security.vpc_cidr.
     trusted_proxies: list[str] = Field(default_factory=list)
     # Also enforce client_cidrs INSIDE the gateway (access_control.allow_cidrs),
     # on top of the ALB security group. Needs trusted_proxies. The in-VPC probe

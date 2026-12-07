@@ -36,6 +36,8 @@ gateway:
 
 security:
   networking: true                    # required: the gateway runs in the platform's private network
+  # vpc_cidr: 10.0.0.0/16             # the VPC's range (a private /16 to /20); must not overlap client_cidrs below.
+  #                                   # Choose before the first deploy: changing it later replaces the VPC.
 
 observability:
   transaction_search: true
@@ -49,7 +51,7 @@ use_cases:
     hostname: claude.corp.example.com                    # CHANGE
     certificate_arn: arn:aws:acm:eu-west-1:000000000000:certificate/00000000-0000-0000-0000-000000000000   # CHANGE
     client_cidrs: [172.16.0.0/16]                        # CHANGE: corporate ranges developers connect from
-    trusted_proxies: [10.0.2.0/24, 10.0.3.0/24]          # the platform's private subnets; keep as is
+    # trusted_proxies: [10.0.2.0/24, 10.0.3.0/24]        # optional: derived from security.vpc_cidr when left out
     # dns: { mode: route53, private_zone: { name: corp.example.com } }   # only if your DNS can't resolve AWS names
 
     # Microsoft Entra ID (docs/walkthrough.md, Register the Entra application)

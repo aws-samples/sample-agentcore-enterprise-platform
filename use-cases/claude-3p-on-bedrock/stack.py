@@ -34,6 +34,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.util
+import ipaddress
 import sys
 from pathlib import Path
 
@@ -771,14 +772,49 @@ def _adot_config(region: str) -> str:
     )
 
 
+def platform_network_errors(cfg, ctx: dict) -> list[str]:
+    """What is wrong between this use case's networks and the platform VPC (empty: fine).
+
+    The ALB admits only client_cidrs, and the VPC's route tables send the answer back
+    over the VPN: a client range inside the VPC's own range can never be reached."""
+    vpc = ctx.get("vpc_cidr")
+    if not vpc:
+        return []
+    net = ipaddress.ip_network(vpc)
+    errors = [
+        f"client_cidrs {c} overlaps the platform VPC {vpc}: set security.vpc_cidr in "
+        "platform.yaml to a range your networks don't use (before the first deploy: "
+        "changing it later replaces the VPC), or change client_cidrs"
+        for c in cfg.client_cidrs
+        if ipaddress.ip_network(c).overlaps(net)
+    ]
+    errors += [
+        f"trusted_proxies {p} is outside the platform VPC {vpc}: remove trusted_proxies "
+        "to use the platform's private subnets"
+        for p in cfg.trusted_proxies
+        if not ipaddress.ip_network(p).subnet_of(net)
+    ]
+    return errors
+
+
 def build(app, ctx: dict, config: dict) -> None:
     """Entry point the platform calls when platform.yaml enables this use case."""
+    if "trusted_proxies" not in config and ctx.get("private_subnet_cidrs"):
+        # The internal ALB sits in the platform's private subnets, so those are the
+        # proxies whose X-Forwarded-For the gateway may trust. Derived from
+        # security.vpc_cidr, so changing the VPC range needs no second edit here.
+        config = {**config, "trusted_proxies": ctx["private_subnet_cidrs"]}
     try:
         cfg = gc.load(config)
     except ValueError as e:  # pydantic.ValidationError subclasses ValueError
         raise ValueError(
             f"use_cases.{USE_CASE} in platform.yaml is invalid:\n{e}"
         ) from None
+    if errors := platform_network_errors(cfg, ctx):
+        raise ValueError(
+            f"use_cases.{USE_CASE} in platform.yaml is invalid:\n"
+            + "\n".join(f"- {e}" for e in errors)
+        )
     stack = Claude3pOnBedrockStack(
         app,
         f"{ctx['prefix']}-uc-{USE_CASE}",
