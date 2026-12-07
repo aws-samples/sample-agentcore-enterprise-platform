@@ -43,3 +43,13 @@ suppressions:
     path: "infra_utils/platform_config.py"
     reason: "credential-provider type names and *_secret_name field names, no values"
     expiration: "2027-05-31"
+  # claude-3p-on-bedrock/stack.py pins the published OpenPGP fingerprint of Anthropic's
+  # release-signing key (RELEASE_KEY_FPR), which the image build verifies downloads with.
+  - rule_id: "SECRET-HEX-HIGH-ENTROPY-STRING"
+    path: "use-cases/claude-3p-on-bedrock/stack.py"
+    reason: "RELEASE_KEY_FPR is the public fingerprint of Anthropic's release-signing key, not a secret"
+    expiration: "2027-05-31"
+  - rule_id: "generic-api-key"
+    path: "use-cases/claude-3p-on-bedrock/stack.py"
+    reason: "the same public key fingerprint (RELEASE_KEY_FPR); also marked gitleaks:allow inline"
+    expiration: "2027-05-31"
