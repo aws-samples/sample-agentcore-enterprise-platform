@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# deploy.sh is an orchestrator, not an interactive AWS CLI session. A caller's
-# pager setting can otherwise trap the deployment summary in repeated `less`
-# screens (observed during the live G0 migration).
-export AWS_PAGER=""
-
-# ── Bash version check (must run before any bash-4 syntax like `declare -A`) ──
-if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
-    echo "ERROR: This script requires bash 4 or newer (you are running bash ${BASH_VERSION})." >&2
+# ── Bash version check (must run before any other code) ──
+# bash 4.4+ is required: besides bash-4 syntax like `declare -A`, bash before
+# 4.4 treats an empty array expanded as "${arr[@]}" as unset under `set -u`,
+# and this script expands arrays that can be empty (CONTEXT_ARGS,
+# M2M_ROTATION_CONTEXT_ARGS, ...).
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] \
+    || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 4 ]; }; then
+    echo "ERROR: This script requires bash 4.4 or newer (you are running bash ${BASH_VERSION})." >&2
     echo "" >&2
     echo "macOS ships bash 3.2 as /bin/bash. To fix:" >&2
     echo "  1. brew install bash" >&2
@@ -16,8 +16,16 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
     echo "       bash scripts/deploy.sh deploy" >&2
     echo "     (or open a new terminal / run 'hash -r' so your PATH picks up" >&2
     echo "      the Homebrew bash at /opt/homebrew/bin/bash or /usr/local/bin/bash)" >&2
+    echo "" >&2
+    echo "Amazon Linux 2 and RHEL 7 ship bash 4.2. Use a newer bash, for example" >&2
+    echo "AWS CloudShell or a newer OS (Amazon Linux 2023, RHEL 8+)." >&2
     exit 1
 fi
+
+# deploy.sh is an orchestrator, not an interactive AWS CLI session. A caller's
+# pager setting can otherwise trap the deployment summary in repeated `less`
+# screens (observed during the live G0 migration).
+export AWS_PAGER=""
 
 # ═══════════════════════════════════════════════════════════════
 # AgentCore Workshop CDK Deploy Script

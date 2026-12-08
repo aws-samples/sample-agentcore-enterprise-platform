@@ -92,7 +92,7 @@ Before you deploy:
 
 - **AWS credentials:** permission to create IAM, Cognito, ECR, CodeBuild, Amazon Bedrock and Bedrock AgentCore resources. The deploy script validates them before making changes.
 - **Bedrock model access:** enable access to the model your agents use (default: Anthropic Claude) in the Amazon Bedrock console, in the Region you deploy to. Deployment succeeds without it, but every agent invocation fails at runtime.
-- **Local tooling:** Python 3.13 (as `python3.13`), a CDK-supported Node.js LTS release (20, 22, or 24) with npm, AWS CLI v2, and bash 4+ (macOS ships 3.2 — `brew install bash`). The script checks these and installs the AWS CDK CLI if it is missing. A container runtime is **not** required: agent images are built remotely in AWS CodeBuild, and it is only useful for testing an image locally.
+- **Local tooling:** Python 3.13 (as `python3.13`), a CDK-supported Node.js LTS release (20, 22, or 24) with npm, AWS CLI v2, and bash 4.4+ (macOS ships 3.2 — `brew install bash`; Amazon Linux 2 and RHEL 7 ship 4.2, so use AWS CloudShell or a newer OS). The script checks these and installs the AWS CDK CLI if it is missing. A container runtime is **not** required: agent images are built remotely in AWS CodeBuild, and it is only useful for testing an image locally.
 - **Region:** pick a Region where AgentCore and your chosen Bedrock model are available. The default is `us-east-1`.
 - **Cost awareness:** networking profiles create a NAT gateway and VPC endpoints with hourly billing. Enabling Transaction Search changes account-level span pricing. Tear down resources when you finish testing.
 
@@ -162,7 +162,7 @@ One command stands up the platform and every use case in the design. You can nar
 NON_INTERACTIVE=1 AWS_REGION=us-east-1 ./scripts/deploy.sh build
 
 # Use the guided run for explanations and checks after each module
-# The script needs bash 4 or newer. macOS includes bash 3.2.
+# The script needs bash 4.4 or newer. macOS includes bash 3.2.
 # Install a newer version with `brew install bash`, then run `bash scripts/deploy.sh ...`.
 ./scripts/deploy.sh workshop                        # Default profile: greenfield
 ./scripts/deploy.sh workshop --profile multi-agent  # Or migration|platform-team|security-focused

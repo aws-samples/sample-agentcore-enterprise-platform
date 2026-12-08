@@ -170,7 +170,7 @@ class Preflight:
             "AWS CLI", ("aws", "--version"), executable="aws", minimum_major=2
         )
         self._check_versioned_tool(
-            "Bash", ("bash", "--version"), executable="bash", minimum_major=4
+            "Bash", ("bash", "--version"), executable="bash", minimum_version=(4, 4)
         )
 
         if not self.which("npx"):
@@ -205,6 +205,7 @@ class Preflight:
         executable: str | None = None,
         minimum_major: int | None = None,
         supported_majors: set[int] | None = None,
+        minimum_version: tuple[int, int] | None = None,
     ) -> None:
         command = executable or args[0]
         if not self.which(command):
@@ -215,6 +216,15 @@ class Preflight:
             self.reporter.fail(subject, f"{command} could not report its version")
             return
         detail = (result.stdout or result.stderr).splitlines()[0]
+        if minimum_version is not None:
+            match = re.search(r"(\d+)\.(\d+)", detail)
+            found = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+            if found < minimum_version:
+                required = ".".join(str(part) for part in minimum_version)
+                self.reporter.fail(
+                    subject, f"{detail}; version {required}+ is required"
+                )
+                return
         if minimum_major is not None or supported_majors is not None:
             match = re.search(r"(\d+)(?:\.\d+)", detail)
             major = int(match.group(1)) if match else 0

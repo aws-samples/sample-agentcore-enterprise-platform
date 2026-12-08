@@ -27,7 +27,7 @@ an access error.
 | `python3.13` | Yes | exactly this name on PATH, not `python3` |
 | `node` + `npm` | Yes | CDK-supported LTS major 20, 22, or 24; CDK runs through npx |
 | `aws` CLI | Yes | v2, configured with working credentials |
-| `bash` 4+ | Yes | macOS ships 3.2 — `brew install bash` |
+| `bash` 4.4+ | Yes | macOS ships 3.2 — `brew install bash`; Amazon Linux 2 / RHEL 7 ship 4.2 — use AWS CloudShell or a newer OS |
 | Docker / finch | **No** | images build in AWS CodeBuild |
 
 ```bash
