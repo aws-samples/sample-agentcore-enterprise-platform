@@ -289,6 +289,46 @@ def test_secrets_only_without_manifest_has_nothing_to_check(tmp_path: Path) -> N
     assert runner.calls == []
 
 
+def test_preflight_fails_bash_older_than_4_4(tmp_path: Path, capsys) -> None:
+    runner = FakeRunner(
+        {("bash", "--version"): CommandResult(0, "GNU bash, version 4.2.46(2)-release")}
+    )
+
+    result = _preflight(_manifest(tmp_path), runner, tmp_path).run()
+
+    output = capsys.readouterr().out
+    assert result == 1
+    assert "[FAIL] Bash: GNU bash, version 4.2.46(2)-release" in output
+    assert "version 4.4+ is required" in output
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["GNU bash, version 4.4.20(1)-release", "GNU bash, version 5.2.37(1)-release"],
+)
+def test_preflight_passes_bash_4_4_and_newer(
+    tmp_path: Path, capsys, version: str
+) -> None:
+    runner = FakeRunner({("bash", "--version"): CommandResult(0, version)})
+
+    result = _preflight(_manifest(tmp_path), runner, tmp_path).run()
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert f"[PASS] Bash: {version}" in output
+
+
+def test_deploy_bash_check_compares_minor_before_other_code() -> None:
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "deploy.sh").read_text(
+        encoding="utf-8"
+    )
+    check = script.index("BASH_VERSINFO[1]")
+    assert check < script.index("export AWS_PAGER")
+    assert "bash 4.4 or newer" in script
+    assert "brew install bash" in script
+    assert "AWS CloudShell" in script
+
+
 def test_deploy_secret_gate_fails_closed_without_dependencies() -> None:
     script = (Path(__file__).resolve().parents[1] / "scripts" / "deploy.sh").read_text(
         encoding="utf-8"

@@ -20,6 +20,11 @@ All notable changes to the accelerator are recorded here.
 
 ### Fixed
 
+- `deploy.sh` and `deploy.sh doctor` now require bash 4.4. Bash 4.2 (Amazon
+  Linux 2, RHEL 7) passed doctor, then `deploy` stopped with
+  `M2M_ROTATION_CONTEXT_ARGS[@]: unbound variable`. Bash before 4.4 treats an
+  empty array as unset under `set -u`. `deploy.sh` now refuses such a bash up
+  front and names the fix, and doctor fails it with `version 4.4+ is required`.
 - A fresh deploy of `claude-3p-on-bedrock` no longer hangs for an hour on the
   gateway image build. PR #165 renamed the build Lambda's entry points to
   `on_event` / `is_complete` and the use case kept the old `handler`, so the
