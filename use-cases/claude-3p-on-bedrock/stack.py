@@ -529,7 +529,8 @@ class Claude3pOnBedrockStack(cdk.Stack):
         # it behind. Existing deployments already have it, so a plain LogGroup
         # would fail with "already exists": create it ignoring that, set the
         # retention, and delete it on destroy unless the use case retains data.
-        insights_name = f"/aws/ecs/containerinsights/{cluster.cluster_name}/performance"
+        cluster_name = cluster.cluster_name
+        insights_name = f"/aws/ecs/containerinsights/{cluster_name}/performance"
         insights_arn = self.format_arn(
             service="logs",
             resource="log-group",
