@@ -524,6 +524,79 @@ class Claude3pOnBedrockStack(cdk.Stack):
             health_check_grace_period=cdk.Duration.seconds(120),
         )
         service.node.add_dependency(image_build)
+        # Container Insights' performance log group. ECS creates it on its first
+        # write, outside CloudFormation and with no retention, so a destroy left
+        # it behind. Existing deployments already have it, so a plain LogGroup
+        # would fail with "already exists": create it ignoring that, set the
+        # retention, and delete it on destroy unless the use case retains data.
+        cluster_name = cluster.cluster_name
+        insights_name = f"/aws/ecs/containerinsights/{cluster_name}/performance"
+        insights_arn = self.format_arn(
+            service="logs",
+            resource="log-group",
+            resource_name=insights_name,
+            arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
+        )
+        insights_actions = ["logs:CreateLogGroup", "logs:PutRetentionPolicy"]
+        if not cfg.retain:
+            insights_actions.append("logs:DeleteLogGroup")
+
+        def insights_policy():
+            return cr.AwsCustomResourcePolicy.from_statements(
+                [
+                    iam.PolicyStatement(
+                        actions=insights_actions,
+                        resources=[insights_arn, f"{insights_arn}:*"],
+                    )
+                ]
+            )
+
+        create_call = cr.AwsSdkCall(
+            service="CloudWatchLogs",
+            action="createLogGroup",
+            parameters={"logGroupName": insights_name},
+            physical_resource_id=cr.PhysicalResourceId.of(insights_name),
+            ignore_error_codes_matching="ResourceAlreadyExistsException",
+        )
+        delete_call = (
+            None
+            if cfg.retain
+            else cr.AwsSdkCall(
+                service="CloudWatchLogs",
+                action="deleteLogGroup",
+                parameters={"logGroupName": insights_name},
+                ignore_error_codes_matching="ResourceNotFoundException",
+            )
+        )
+        insights_group = cr.AwsCustomResource(
+            self,
+            "ContainerInsightsLogGroup",
+            on_create=create_call,
+            on_update=create_call,
+            on_delete=delete_call,
+            policy=insights_policy(),
+            install_latest_aws_sdk=False,
+        )
+        retention_call = cr.AwsSdkCall(
+            service="CloudWatchLogs",
+            action="putRetentionPolicy",
+            parameters={
+                "logGroupName": insights_name,
+                "retentionInDays": cfg.log_retention_days,
+            },
+            physical_resource_id=cr.PhysicalResourceId.of(insights_name),
+        )
+        insights_retention = cr.AwsCustomResource(
+            self,
+            "ContainerInsightsRetention",
+            on_create=retention_call,
+            on_update=retention_call,
+            policy=insights_policy(),
+            install_latest_aws_sdk=False,
+        )
+        insights_retention.node.add_dependency(insights_group)
+        # The group exists, with retention, before the first task writes to it.
+        service.node.add_dependency(insights_group, insights_retention)
         # Found live: without this, CloudFormation creates the service while the
         # execution role's policy (which waits on the RDS secret) is still being
         # created, so the first tasks fail with AccessDenied on GetSecretValue.

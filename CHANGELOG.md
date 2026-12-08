@@ -31,6 +31,16 @@ All notable changes to the accelerator are recorded here.
   trigger failed with `Runtime.HandlerNotFound` and CloudFormation waited for its
   custom-resource timeout. The use case now uses the same Provider-based build
   waiter as the runtime stacks.
+- `claude-3p-on-bedrock` no longer leaves the Container Insights log group
+  `/aws/ecs/containerinsights/<cluster>/performance` behind after destroy. ECS
+  creates it itself with no retention. The stack now creates it, or adopts it if
+  it already exists, before the service starts. It gets `log_retention_days` and
+  is deleted on destroy unless `retain` is true.
+- `build` on a fresh account with a use case enabled no longer fails with
+  `Unable to fetch parameters [/<project>/<env>/gateway/url]`. Each use-case
+  stack now depends on the core stacks its manifest `requires`, so
+  `cdk deploy --all` deploys them first. The dependency sets deploy order only
+  and adds no cross-stack references.
 
 ### Changed
 
@@ -54,14 +64,6 @@ All notable changes to the accelerator are recorded here.
   posture layers, generated from `POSTURES`.
 - `presets/production.yaml` and `presets/federated.yaml` pin
   `identity.mode: direct` explicitly.
-
-### Fixed
-
-- `build` on a fresh account with a use case enabled no longer fails with
-  `Unable to fetch parameters [/<project>/<env>/gateway/url]`. Each use-case
-  stack now depends on the core stacks its manifest `requires`, so
-  `cdk deploy --all` deploys them first. The dependency sets deploy order only
-  and adds no cross-stack references.
 
 ### Upgrade note
 
