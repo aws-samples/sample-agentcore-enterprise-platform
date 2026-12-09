@@ -316,6 +316,49 @@ def too_broad(cidr: str) -> bool:
     return ipaddress.ip_network(cidr, strict=False).prefixlen < MIN_CLIENT_PREFIX
 
 
+def client_network_problems(
+    client_cidrs: list[str],
+    vpc_cidr: str,
+    private_subnets: list[str],
+    public_subnets: list[str],
+) -> list[str]:
+    """What is wrong with client_cidrs given the platform VPC (empty: fine).
+
+    - Outside the VPC (corporate network, VPN client pool): fine.
+    - Inside one of the VPC's public subnets (a test desktop or bastion there): fine;
+      it reaches the internal ALB directly.
+    - Overlapping a private subnet: refused. Those hold the ALB, which the gateway
+      trusts as a proxy, so a client there could forge X-Forwarded-For.
+    - Any other overlap with the VPC (a corporate range that contains or straddles
+      it, or falls in its unused space): refused. The VPC routes its whole range
+      locally, so replies to that range would never leave the VPC.
+    """
+    vpc = ipaddress.ip_network(vpc_cidr)
+    private = [ipaddress.ip_network(p) for p in private_subnets]
+    public = [ipaddress.ip_network(p) for p in public_subnets]
+    problems = []
+    for c in client_cidrs:
+        net = ipaddress.ip_network(c, strict=False)
+        if not net.overlaps(vpc) or any(net.subnet_of(p) for p in public):
+            continue
+        hit = [str(p) for p in private if net.overlaps(p)]
+        if net.subnet_of(vpc) and hit:
+            problems.append(
+                f"client_cidrs {c} overlaps the platform's private subnets {hit}, which "
+                "the gateway trusts as proxies. A client inside the VPC must sit in a "
+                f"public subnet {[str(p) for p in public]}"
+            )
+        else:
+            problems.append(
+                f"client_cidrs {c} overlaps the platform VPC {vpc_cidr}: the VPC routes "
+                "its whole range locally, so this network can't reach the gateway. Set "
+                "security.vpc_cidr in platform.yaml to a range your networks don't use "
+                "(before the first deploy: changing it later replaces the VPC), or change "
+                "client_cidrs. Only the VPC's public subnets can hold clients"
+            )
+    return problems
+
+
 class AgentCoreTools(_Strict):
     """The platform's AgentCore Gateway as an MCP server in Claude Code and Cowork.
 

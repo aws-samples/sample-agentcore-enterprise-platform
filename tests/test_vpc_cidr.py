@@ -23,6 +23,7 @@ from infra_utils.platform_config import (
     PlatformConfig,
     apply_environment_overrides,
     private_subnet_cidrs,
+    public_subnet_cidrs,
     to_env,
 )
 
@@ -83,7 +84,9 @@ def test_design_plan_names_the_range():
 
 
 # ── the subnet helper matches what CDK really creates ─────────────────────────
-def _private_subnets(vpc_cidr: str, azs: list[str] | None) -> list[str]:
+def _private_subnets(
+    vpc_cidr: str, azs: list[str] | None, kind: str = "Private"
+) -> list[str]:
     cdk = pytest.importorskip("aws_cdk")
     from aws_cdk.assertions import Template
 
@@ -103,7 +106,7 @@ def _private_subnets(vpc_cidr: str, azs: list[str] | None) -> list[str]:
     named = sorted(
         (lid, r["Properties"]["CidrBlock"])
         for lid, r in subnets.items()
-        if "PrivateSubnet" in lid
+        if f"{kind}Subnet" in lid
     )
     return [cidr for _, cidr in named]
 
@@ -118,9 +121,12 @@ def _private_subnets(vpc_cidr: str, azs: list[str] | None) -> list[str]:
     ],
 )
 def test_private_subnet_helper_matches_the_synthesized_network_stack(vpc_cidr, azs):
-    real = _private_subnets(vpc_cidr, azs)
-    assert sorted(private_subnet_cidrs(vpc_cidr, len(azs) if azs else 2)) == sorted(
-        real
+    n = len(azs) if azs else 2
+    assert sorted(private_subnet_cidrs(vpc_cidr, n)) == sorted(
+        _private_subnets(vpc_cidr, azs)
+    )
+    assert sorted(public_subnet_cidrs(vpc_cidr, n)) == sorted(
+        _private_subnets(vpc_cidr, azs, "Public")
     )
 
 
@@ -177,6 +183,7 @@ def _build(raw: dict, vpc_cidr: str):
         "cdk_env": env,
         "vpc_cidr": vpc_cidr,
         "private_subnet_cidrs": private_subnet_cidrs(vpc_cidr),
+        "public_subnet_cidrs": public_subnet_cidrs(vpc_cidr),
     }
     _stack_module().build(app, ctx, raw)
     return app.node.find_child("p-e-uc-claude-3p-on-bedrock")
@@ -206,9 +213,45 @@ def test_stale_trusted_proxies_outside_the_new_range_are_refused():
 
 def test_client_networks_overlapping_the_vpc_are_refused_with_the_fix():
     pytest.importorskip("aws_cdk")
-    raw = _raw(client_cidrs=["172.20.4.0/22"])
+    raw = _raw(client_cidrs=["172.16.0.0/12"])  # a corporate range containing the VPC
     raw.pop("trusted_proxies")
     with pytest.raises(ValueError, match=r"overlaps the platform VPC 172\.20\.0\.0/16"):
+        _build(raw, "172.20.0.0/16")
+
+
+def test_a_client_in_a_public_subnet_is_accepted():
+    # A test desktop or bastion in the VPC's public subnet reaches the internal ALB
+    # directly: no VPN. The ALB security group then admits that subnet.
+    pytest.importorskip("aws_cdk")
+    from aws_cdk.assertions import Template
+
+    raw = _raw(client_cidrs=["172.20.0.0/24", "192.168.0.0/22"])
+    raw.pop("trusted_proxies")
+    resources = Template.from_stack(_build(raw, "172.20.0.0/16")).to_json()["Resources"]
+    cidrs = {
+        rule.get("CidrIp")
+        for r in resources.values()
+        if r["Type"] == "AWS::EC2::SecurityGroup"
+        for rule in r["Properties"].get("SecurityGroupIngress", [])
+        if rule.get("FromPort") == 443
+    }
+    assert {"172.20.0.0/24", "192.168.0.0/22"} <= cidrs
+
+
+@pytest.mark.parametrize(
+    "client, message",
+    [
+        ("172.20.2.0/24", r"private subnets \['172\.20\.2\.0/24'\]"),
+        ("172.20.0.0/16", "private subnets"),
+        ("172.20.100.0/24", "routes its whole range locally"),
+        ("172.16.0.0/12", "routes its whole range locally"),
+    ],
+)
+def test_clients_that_cannot_work_are_refused(client, message):
+    pytest.importorskip("aws_cdk")
+    raw = _raw(client_cidrs=[client])
+    raw.pop("trusted_proxies")
+    with pytest.raises(ValueError, match=message):
         _build(raw, "172.20.0.0/16")
 
 
@@ -261,7 +304,9 @@ def test_app_refuses_client_networks_inside_the_vpc(tmp_path):
     pytest.importorskip("aws_cdk")
     bad = tmp_path / "bad.yaml"
     cfg = yaml.safe_load((FIXTURES / "claude-3p-on-bedrock-vpc-cidr.yaml").read_text())
-    cfg["use_cases"]["claude-3p-on-bedrock"]["client_cidrs"] = ["172.20.8.0/22"]
+    cfg["use_cases"]["claude-3p-on-bedrock"]["client_cidrs"] = [
+        "172.20.8.0/22"
+    ]  # unused space
     bad.write_text(yaml.safe_dump(cfg))
     env = {
         **os.environ,

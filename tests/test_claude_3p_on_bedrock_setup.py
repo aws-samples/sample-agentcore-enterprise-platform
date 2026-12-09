@@ -51,10 +51,28 @@ def test_cert_coverage():
 
 
 def test_platform_vpc_overlap():
+    # Any overlap at all: what picking a VPC range must avoid.
     assert setup.overlaps_platform_vpc(["10.0.5.0/24", "172.16.0.0/22"]) == [
         "10.0.5.0/24"
     ]
     assert setup.overlaps_platform_vpc(["172.16.0.0/22"]) == []
+
+
+def test_clash_is_an_overlap_outside_the_vpc_subnets():
+    # Default VPC 10.0.0.0/16: public 10.0.0.0/24 and 10.0.1.0/24, private .2 and .3.
+    assert setup.clashes_with_vpc(["10.0.0.0/8"]) == ["10.0.0.0/8"]  # contains the VPC
+    assert setup.clashes_with_vpc(["10.0.100.0/24"]) == [
+        "10.0.100.0/24"
+    ]  # unused space
+    assert (
+        setup.clashes_with_vpc(["10.0.0.0/24"]) == []
+    )  # a public subnet: in-VPC client
+    assert setup.clashes_with_vpc(["10.0.2.0/24"]) == []  # private: refused elsewhere
+    assert setup.clashes_with_vpc(["192.168.0.0/22"]) == []
+    assert setup.in_public_subnets(["10.0.0.0/24", "10.0.1.128/25", "10.0.2.0/24"]) == [
+        "10.0.0.0/24",
+        "10.0.1.128/25",
+    ]
 
 
 def test_best_public_zone_ignores_private_and_prefers_longest():
@@ -658,10 +676,11 @@ def test_platform_vpc_is_read_from_the_file_or_defaults():
 
 
 def test_overlap_is_checked_against_the_given_range():
-    assert setup.overlaps_platform_vpc(["172.20.4.0/22"], "172.20.0.0/16") == [
-        "172.20.4.0/22"
+    assert setup.clashes_with_vpc(["172.16.0.0/12"], "172.20.0.0/16") == [
+        "172.16.0.0/12"
     ]
-    assert setup.overlaps_platform_vpc(["172.20.4.0/22"]) == []  # default 10.0.0.0/16
+    assert setup.clashes_with_vpc(["172.16.0.0/12"]) == []  # default 10.0.0.0/16
+    assert setup.clashes_with_vpc(["172.20.0.0/24"], "172.20.0.0/16") == []  # public
 
 
 def test_suggestion_avoids_the_networks_developers_use():
@@ -693,8 +712,9 @@ def test_no_clash_keeps_the_range_and_leaves_trusted_proxies_to_the_stack(
 
 
 def test_a_clash_asks_for_another_range_and_writes_it(tmp_path, monkeypatch):
+    # The corporate 10.0.0.0/8 contains the default VPC 10.0.0.0/16.
     w, manifest = _vpc_wizard(tmp_path, monkeypatch, {"vpc_cidr": "172.20.0.0/16"})
-    w._platform_network(["10.0.5.0/24"])
+    w._platform_network(["10.0.0.0/8"])
     assert (
         yaml.safe_load(manifest.read_text())["security"]["vpc_cidr"] == "172.20.0.0/16"
     )
@@ -705,14 +725,22 @@ def test_a_clash_without_an_answer_stops_instead_of_guessing(tmp_path, monkeypat
     # Non-interactive: changing the VPC range replaces the VPC, so never silently.
     w, manifest = _vpc_wizard(tmp_path, monkeypatch)
     with pytest.raises(SystemExit, match="Set security.vpc_cidr"):
-        w._platform_network(["10.0.5.0/24"])
+        w._platform_network(["10.0.100.0/24"])  # unused VPC space: a clash
     assert manifest.read_text() == _PINNED
 
 
 def test_an_answer_that_still_overlaps_is_refused(tmp_path, monkeypatch):
     w, _ = _vpc_wizard(tmp_path, monkeypatch, {"vpc_cidr": "10.0.0.0/16"})
     with pytest.raises(SystemExit, match="no answer|overlap"):
-        w._platform_network(["10.0.5.0/24"])
+        w._platform_network(["10.0.0.0/8"])
+
+
+def test_a_client_in_a_public_subnet_needs_no_new_range(tmp_path, monkeypatch, capsys):
+    # A test desktop in the public subnet 10.0.0.0/24 reaches the internal ALB directly.
+    w, manifest = _vpc_wizard(tmp_path, monkeypatch)
+    w._platform_network(["10.0.0.0/24", "192.168.0.0/22"])
+    assert manifest.read_text() == _PINNED
+    assert "in the VPC's public subnets" in capsys.readouterr().out
 
 
 def test_explicit_trusted_proxies_are_kept_only_while_inside_the_vpc(

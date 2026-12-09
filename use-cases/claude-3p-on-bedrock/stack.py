@@ -848,19 +848,18 @@ def _adot_config(region: str) -> str:
 def platform_network_errors(cfg, ctx: dict) -> list[str]:
     """What is wrong between this use case's networks and the platform VPC (empty: fine).
 
-    The ALB admits only client_cidrs, and the VPC's route tables send the answer back
-    over the VPN: a client range inside the VPC's own range can never be reached."""
+    Clients outside the VPC, or inside it but outside the private subnets, are fine
+    (gateway/config.py client_network_problems has the rules)."""
     vpc = ctx.get("vpc_cidr")
     if not vpc:
         return []
     net = ipaddress.ip_network(vpc)
-    errors = [
-        f"client_cidrs {c} overlaps the platform VPC {vpc}: set security.vpc_cidr in "
-        "platform.yaml to a range your networks don't use (before the first deploy: "
-        "changing it later replaces the VPC), or change client_cidrs"
-        for c in cfg.client_cidrs
-        if ipaddress.ip_network(c).overlaps(net)
-    ]
+    errors = gc.client_network_problems(
+        cfg.client_cidrs,
+        vpc,
+        ctx.get("private_subnet_cidrs") or [],
+        ctx.get("public_subnet_cidrs") or [],
+    )
     errors += [
         f"trusted_proxies {p} is outside the platform VPC {vpc}: remove trusted_proxies "
         "to use the platform's private subnets"
@@ -877,6 +876,23 @@ def build(app, ctx: dict, config: dict) -> None:
         # proxies whose X-Forwarded-For the gateway may trust. Derived from
         # security.vpc_cidr, so changing the VPC range needs no second edit here.
         config = {**config, "trusted_proxies": ctx["private_subnet_cidrs"]}
+    if ctx.get("vpc_cidr"):
+        # Before gc.load: a client in a private subnet would otherwise surface only as
+        # "client_cidrs overlaps trusted_proxies", without saying where to put it.
+        try:
+            early = gc.client_network_problems(
+                list(config.get("client_cidrs") or []),
+                ctx["vpc_cidr"],
+                ctx.get("private_subnet_cidrs") or [],
+                ctx.get("public_subnet_cidrs") or [],
+            )
+        except (TypeError, ValueError):
+            early = []  # malformed CIDRs: gc.load names them
+        if early:
+            raise ValueError(
+                f"use_cases.{USE_CASE} in platform.yaml is invalid:\n"
+                + "\n".join(f"- {e}" for e in early)
+            )
     try:
         cfg = gc.load(config)
     except ValueError as e:  # pydantic.ValidationError subclasses ValueError

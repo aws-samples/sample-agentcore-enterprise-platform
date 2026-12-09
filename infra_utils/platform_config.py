@@ -1433,6 +1433,18 @@ def parse_vpc_cidr(value: str) -> ipaddress.IPv4Network:
     return net
 
 
+def public_subnet_cidrs(vpc_cidr: str, az_count: int = 2) -> list[str]:
+    """The public subnets the network stack creates in `vpc_cidr` (one /24 per AZ,
+    allocated first). Checked against the synthesized stack in tests/test_vpc_cidr.py."""
+    base = parse_vpc_cidr(vpc_cidr)
+    subnets = list(base.subnets(new_prefix=24))
+    if len(subnets) < 2 * az_count:
+        raise ValueError(
+            f"security.vpc_cidr {vpc_cidr!r} is too small for {az_count} AZs"
+        )
+    return [str(s) for s in subnets[:az_count]]
+
+
 def private_subnet_cidrs(vpc_cidr: str, az_count: int = 2) -> list[str]:
     """The private subnets the network stack creates in `vpc_cidr`.
 

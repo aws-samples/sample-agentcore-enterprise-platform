@@ -6,6 +6,12 @@ All notable changes to the accelerator are recorded here.
 
 ### Added
 
+- `claude-3p-on-bedrock` accepts clients inside the platform VPC when they sit in
+  one of its public subnets, for example a test desktop reached with Systems
+  Manager, so the use case can be tried without a VPN. Ranges in the private
+  subnets (the gateway's trusted proxies), ranges that contain or straddle the
+  VPC, and ranges in its unused space stay refused, each with its own message.
+  Use cases also get `public_subnet_cidrs` in their build context.
 - `security.vpc_cidr` sets the platform VPC's address range (a private `/16` to
   `/20`; default `10.0.0.0/16`, so nothing changes unless you set it). The
   `networking` stack and `VPC_CIDR` follow it. Choose it before the first deploy:

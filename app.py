@@ -36,6 +36,7 @@ from infra_utils.platform_config import (
     migration_production_error,
     parse_vpc_cidr,
     private_subnet_cidrs,
+    public_subnet_cidrs,
     resolve_deployment_mode,
     resolve_synth_region,
     to_env,
@@ -952,6 +953,14 @@ if platform_config and platform_config.use_cases:
         "vpc_cidr": vpc_cidr if networking_stack else "",
         "private_subnet_cidrs": (
             private_subnet_cidrs(
+                vpc_cidr, len(networking_azs) if networking_azs else DEFAULT_MAX_AZS
+            )
+            if networking_stack
+            else []
+        ),
+        # Where a client inside the VPC may sit (a test desktop or bastion).
+        "public_subnet_cidrs": (
+            public_subnet_cidrs(
                 vpc_cidr, len(networking_azs) if networking_azs else DEFAULT_MAX_AZS
             )
             if networking_stack

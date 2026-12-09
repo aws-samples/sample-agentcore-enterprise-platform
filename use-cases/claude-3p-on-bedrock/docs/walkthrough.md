@@ -53,6 +53,12 @@ network, never over the internet.
 
 The platform doesn't create the VPN or these routes for you.
 
+**No VPN yet?** A machine inside the platform VPC reaches the gateway without one,
+for a demo or a pilot: a desktop in one of the VPC's **public** subnets
+(`10.0.0.0/24` or `10.0.1.0/24` with the default network), reached with Systems
+Manager Fleet Manager and no inbound ports. List that subnet in `client_cidrs`.
+The private subnets can't hold clients: the gateway trusts them as proxies.
+
 Give the wizard the networks developers connect from, such as the VPN client
 pool, not every range that is routed to the VPC. It accepts IPv4 ranges from
 `/8` up to `/32`, and refuses wider ones like `0.0.0.0/0`.
