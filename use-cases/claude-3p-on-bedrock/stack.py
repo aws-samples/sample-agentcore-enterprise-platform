@@ -859,6 +859,7 @@ def platform_network_errors(cfg, ctx: dict) -> list[str]:
         vpc,
         ctx.get("private_subnet_cidrs") or [],
         ctx.get("public_subnet_cidrs") or [],
+        ctx.get("client_subnet_cidrs") or [],
     )
     errors += [
         f"trusted_proxies {p} is outside the platform VPC {vpc}: remove trusted_proxies "
@@ -885,6 +886,7 @@ def build(app, ctx: dict, config: dict) -> None:
                 ctx["vpc_cidr"],
                 ctx.get("private_subnet_cidrs") or [],
                 ctx.get("public_subnet_cidrs") or [],
+                ctx.get("client_subnet_cidrs") or [],
             )
         except (TypeError, ValueError):
             early = []  # malformed CIDRs: gc.load names them

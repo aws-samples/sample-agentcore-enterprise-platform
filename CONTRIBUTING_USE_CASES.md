@@ -50,8 +50,8 @@ with a core stack.
 - Consume the platform via `docs/PLATFORM_INTERFACE.md` (SSM parameters +
   Cognito tokens), never by importing core stacks. `stack.py` gets a small
   context dict (project, environment, prefix, ssm_prefix, region, cdk_env,
-  vpc_cidr, private_subnet_cidrs and public_subnet_cidrs when the footprint has
-  networking) —
+  vpc_cidr, private_subnet_cidrs, public_subnet_cidrs and client_subnet_cidrs when
+  the footprint has networking) —
   that and SSM is everything you need.
 
 ## The verify contract

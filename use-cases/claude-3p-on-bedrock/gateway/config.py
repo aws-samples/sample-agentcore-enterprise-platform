@@ -321,12 +321,15 @@ def client_network_problems(
     vpc_cidr: str,
     private_subnets: list[str],
     public_subnets: list[str],
+    client_subnets: list[str] = (),
 ) -> list[str]:
     """What is wrong with client_cidrs given the platform VPC (empty: fine).
 
     - Outside the VPC (corporate network, VPN client pool): fine.
-    - Inside one of the VPC's public subnets (a test desktop or bastion there): fine;
-      it reaches the internal ALB directly.
+    - Inside one of the VPC's Clients subnets (security.client_subnets) or public
+      subnets (a test desktop or bastion there): fine; it reaches the internal ALB
+      directly. Prefer the Clients subnets: accounts with VPC Block Public Access
+      drop internet replies to machines in public subnets.
     - Overlapping a private subnet: refused. Those hold the ALB, which the gateway
       trusts as a proxy, so a client there could forge X-Forwarded-For.
     - Any other overlap with the VPC (a corporate range that contains or straddles
@@ -335,7 +338,7 @@ def client_network_problems(
     """
     vpc = ipaddress.ip_network(vpc_cidr)
     private = [ipaddress.ip_network(p) for p in private_subnets]
-    public = [ipaddress.ip_network(p) for p in public_subnets]
+    public = [ipaddress.ip_network(p) for p in [*client_subnets, *public_subnets]]
     problems = []
     for c in client_cidrs:
         net = ipaddress.ip_network(c, strict=False)
@@ -346,7 +349,7 @@ def client_network_problems(
             problems.append(
                 f"client_cidrs {c} overlaps the platform's private subnets {hit}, which "
                 "the gateway trusts as proxies. A client inside the VPC must sit in a "
-                f"public subnet {[str(p) for p in public]}"
+                f"client or public subnet {[str(p) for p in public]}"
             )
         else:
             problems.append(
@@ -354,7 +357,8 @@ def client_network_problems(
                 "its whole range locally, so this network can't reach the gateway. Set "
                 "security.vpc_cidr in platform.yaml to a range your networks don't use "
                 "(before the first deploy: changing it later replaces the VPC), or change "
-                "client_cidrs. Only the VPC's public subnets can hold clients"
+                "client_cidrs. Only the VPC's client and public subnets can hold clients "
+                "(security.client_subnets adds client subnets)"
             )
     return problems
 

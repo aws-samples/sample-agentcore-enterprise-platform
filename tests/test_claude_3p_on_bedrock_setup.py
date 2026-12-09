@@ -740,7 +740,7 @@ def test_a_client_in_a_public_subnet_needs_no_new_range(tmp_path, monkeypatch, c
     w, manifest = _vpc_wizard(tmp_path, monkeypatch)
     w._platform_network(["10.0.0.0/24", "192.168.0.0/22"])
     assert manifest.read_text() == _PINNED
-    assert "in the VPC's public subnets" in capsys.readouterr().out
+    assert "in the VPC's client or public subnets" in capsys.readouterr().out
 
 
 def test_explicit_trusted_proxies_are_kept_only_while_inside_the_vpc(
@@ -756,3 +756,15 @@ def test_explicit_trusted_proxies_are_kept_only_while_inside_the_vpc(
     w, _ = _vpc_wizard(tmp_path / "moved", monkeypatch, existing=inside, text=moved)
     w._platform_network(["192.168.0.0/22"])
     assert "trusted_proxies" not in w.cfg
+
+
+def test_client_subnets_hold_in_vpc_clients_only_when_enabled():
+    # Default VPC 10.0.0.0/16: the Clients subnets are 10.0.4.0/24 and 10.0.5.0/24.
+    assert setup.client_homes("10.0.0.0/16", clients=True)[:2] == [
+        "10.0.4.0/24",
+        "10.0.5.0/24",
+    ]
+    assert setup.in_public_subnets(["10.0.4.0/24"], clients=True) == ["10.0.4.0/24"]
+    assert setup.in_public_subnets(["10.0.4.0/24"]) == []  # not created: unused space
+    assert setup.clashes_with_vpc(["10.0.4.0/24"], clients=True) == []
+    assert setup.clashes_with_vpc(["10.0.4.0/24"]) == ["10.0.4.0/24"]

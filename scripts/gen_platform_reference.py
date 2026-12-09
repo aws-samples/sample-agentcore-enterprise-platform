@@ -72,6 +72,7 @@ DESCRIPTIONS: dict[str, str] = {
     "gateway.web_search": "Built-in web-search connector on the gateway. `auto` turns it on only in regions where the connector exists.",
     "gateway.tools": "Gateway targets the gateway stack deploys; omitted = the `sample-tool` Lambda default. A bare name is a Lambda tool: `sample-tool`, or a handler directory under `tools/` (dashes become underscores) with its `tool_spec.json`. A block has a `name` and a `type`: `lambda` (optional `source_dir`, `tool_spec`, `env_vars`) or `openapi` (`schema_path` to a local JSON/YAML spec inlined at synth, plus `credential_provider` with `type` `api_key` or `oauth`, the AgentCore Identity provider `arn` and, for OAuth only, `scopes`). See docs/GATEWAY_TARGETS.md.",
     # security
+    "security.client_subnets": 'Adds one `/24` "Clients" subnet per AZ to the platform VPC for machines people work on inside it (a test desktop or bastion, reached with Systems Manager). They reach the internet through the NAT gateway and get no public IPs, which accounts with VPC Block Public Access in ingress mode allow; a use case can list them in its client networks. Needs `security.networking`. The Public and Private subnets keep their ranges.',
     "security.vpc_cidr": "Address range of the VPC the `networking` stack creates (a private /16 to /20; the stack carves /24 public and private subnets out of it). Choose it before the first deploy and keep it clear of every network that reaches the platform (VPN, Direct Connect, peered VPCs): changing it later replaces the VPC and everything in it.",
     "security.networking": "VPC mode: runtimes in private subnets behind a NAT gateway and VPC endpoints. Adds the `networking` stack; required by migration private dependencies.",
     "security.cloudtrail_alerting": "The `security` stack: a CloudTrail trail plus alerting. Needed for `traceability` to fire at all.",
@@ -186,6 +187,7 @@ ENV: dict[str, str] = {
     "gateway.web_search": "ENABLE_WEB_SEARCH",
     "security.networking": "ENABLE_NETWORKING",
     "security.vpc_cidr": "VPC_CIDR",
+    "security.client_subnets": "ENABLE_CLIENT_SUBNETS",
     "security.cloudtrail_alerting": "ENABLE_SECURITY",
     "security.resource_policies": "ENABLE_RESOURCE_POLICIES",
     "security.egress_filter": "ENABLE_EGRESS_FILTER",

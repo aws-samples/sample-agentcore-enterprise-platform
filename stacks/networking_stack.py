@@ -45,6 +45,7 @@ class NetworkingStack(cdk.Stack):
         log_retention_days: int = 30,
         retain_data: bool = False,
         availability_zones: list[str] | None = None,
+        client_subnets: bool = False,
         **kwargs,
     ):
         super().__init__(scope, id, **kwargs)
@@ -79,8 +80,27 @@ class NetworkingStack(cdk.Stack):
                     subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS,
                     cidr_mask=24,
                 ),
+                # Machines people work on inside the VPC (a test desktop, a bastion):
+                # internet through the NAT gateway, no public IPs, which is what
+                # accounts with VPC Block Public Access (ingress mode) allow. Listed
+                # last, so the Public and Private subnets keep their address ranges.
+                *(
+                    [
+                        ec2.SubnetConfiguration(
+                            name="Clients",
+                            subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS,
+                            cidr_mask=24,
+                        )
+                    ]
+                    if client_subnets
+                    else []
+                ),
             ],
         )
+        # The Clients subnets share the Private subnets' type, so every selection
+        # below names the group: runtimes, endpoints and the published ids stay
+        # on the Private subnets.
+        private = ec2.SubnetSelection(subnet_group_name="Private")
 
         # Production: VPC flow logs to CloudWatch with bounded retention.
         if retain_data:
@@ -123,6 +143,7 @@ class NetworkingStack(cdk.Stack):
             self.vpc.add_interface_endpoint(
                 "BedrockEndpoint",
                 service=ec2.InterfaceVpcEndpointAwsService.BEDROCK_RUNTIME,
+                subnets=private,
             )
             # Required for VPC-mode container runtimes: AgentCore pulls and
             # periodically refreshes the image from ECR, whose layers live in S3.
@@ -131,19 +152,23 @@ class NetworkingStack(cdk.Stack):
             self.vpc.add_interface_endpoint(
                 "EcrApiEndpoint",
                 service=ec2.InterfaceVpcEndpointAwsService.ECR,
+                subnets=private,
             )
             self.vpc.add_interface_endpoint(
                 "EcrDockerEndpoint",
                 service=ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER,
+                subnets=private,
             )
             self.vpc.add_interface_endpoint(
                 "LogsEndpoint",
                 service=ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
+                subnets=private,
             )
             if migration_ca_bundle_secret_name:
                 self.vpc.add_interface_endpoint(
                     "SecretsManagerEndpoint",
                     service=ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER,
+                    subnets=private,
                 )
             self.vpc.add_gateway_endpoint(
                 "S3Endpoint",
@@ -158,6 +183,7 @@ class NetworkingStack(cdk.Stack):
                     f"com.amazonaws.{self.region}.bedrock-agentcore.gateway", 443
                 ),
                 private_dns_enabled=True,
+                subnets=private,
             )
             if org_id:
                 endpoint_policy = load_control(
@@ -171,7 +197,7 @@ class NetworkingStack(cdk.Stack):
         # public subnet gives them no internet route (AWS docs), so the runtimes
         # would lose Bedrock access.
         self.private_subnet_ids = self.vpc.select_subnets(
-            subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
+            subnet_group_name="Private"
         ).subnet_ids
 
         ssm.StringParameter(
@@ -188,6 +214,21 @@ class NetworkingStack(cdk.Stack):
             parameter_name=f"/{project_name}/{environment}/networking/private-subnet-ids",
             string_value=",".join(self.private_subnet_ids),
         )
+        self.client_subnet_ids = (
+            self.vpc.select_subnets(subnet_group_name="Clients").subnet_ids
+            if client_subnets
+            else []
+        )
+        if client_subnets:
+            ssm.StringParameter(
+                self,
+                "SSMClientSubnetIds",
+                parameter_name=f"/{project_name}/{environment}/networking/client-subnet-ids",
+                string_value=",".join(self.client_subnet_ids),
+            )
+            cdk.CfnOutput(
+                self, "ClientSubnetIds", value=",".join(self.client_subnet_ids)
+            )
         ssm.StringParameter(
             self,
             "SSMRuntimeSecurityGroupId",
@@ -220,9 +261,7 @@ class NetworkingStack(cdk.Stack):
                 timeout=cdk.Duration.seconds(60),
                 memory_size=256,
                 vpc=self.vpc,
-                vpc_subnets=ec2.SubnetSelection(
-                    subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
-                ),
+                vpc_subnets=private,
                 security_groups=[self.runtime_security_group],
                 log_group=probe_log_group,
                 environment={

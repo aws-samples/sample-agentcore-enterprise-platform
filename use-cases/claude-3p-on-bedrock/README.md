@@ -209,8 +209,8 @@ see **[Change models, teams and settings](docs/changes.md)**. Most changes are a
   `/16` to `/20`). Your corporate ranges must not overlap it: the wizard and the
   synth stop and tell you. Changing the range after the first deploy replaces the
   VPC and everything in it, so decide it up front. A client inside the VPC, such as
-  a test desktop in one of its public subnets, is allowed: list that subnet in
-  `client_cidrs`. See
+  a test desktop, is allowed in the Clients subnets (`security.client_subnets: true`)
+  or a public subnet: list that subnet in `client_cidrs`. See
   [Connect the corporate network](docs/walkthrough.md#connect-the-corporate-network).
 - **IPv4 only, and not too wide.** `client_cidrs` accepts IPv4 ranges only,
   because sign-in breaks behind an internal dual-stack load balancer, and

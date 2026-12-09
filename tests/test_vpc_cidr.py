@@ -328,3 +328,129 @@ def test_app_refuses_client_networks_inside_the_vpc(tmp_path):
     )
     assert done.returncode != 0
     assert "overlaps the platform VPC 172.20.0.0/16" in done.stderr
+
+
+# ── security.client_subnets: a subnet behind the NAT for in-VPC clients ───────
+def _network_template(vpc_cidr="172.20.0.0/16", client_subnets=False, azs=None):
+    cdk = pytest.importorskip("aws_cdk")
+    from aws_cdk.assertions import Template
+
+    from stacks.networking_stack import NetworkingStack
+
+    app = cdk.App()
+    stack = NetworkingStack(
+        app,
+        "n",
+        project_name="p",
+        environment="e",
+        vpc_cidr=vpc_cidr,
+        enable_vpc_endpoints=True,
+        availability_zones=azs,
+        client_subnets=client_subnets,
+        env=cdk.Environment(account="111111111111", region="us-east-1"),
+    )
+    return stack, Template.from_stack(stack).to_json()
+
+
+def test_client_subnets_setting_needs_networking():
+    with pytest.raises(ValidationError, match="security.networking: true"):
+        PlatformConfig.model_validate({"security": {"client_subnets": True}})
+    cfg = PlatformConfig.model_validate(
+        {"security": {"networking": True, "client_subnets": True}}
+    )
+    assert to_env(cfg)["ENABLE_CLIENT_SUBNETS"] == "true"
+
+
+@pytest.mark.parametrize("azs", [None, ["us-east-1a", "us-east-1b", "us-east-1c"]])
+def test_client_subnets_sit_after_public_and_private_behind_the_nat(azs):
+    from infra_utils.platform_config import client_subnet_cidrs
+
+    _, off = _network_template(azs=azs)
+    _, on = _network_template(client_subnets=True, azs=azs)
+    n = len(azs) if azs else 2
+    res = on["Resources"]
+    subnets = {
+        k: r["Properties"] for k, r in res.items() if r["Type"] == "AWS::EC2::Subnet"
+    }
+    clients = {k: p for k, p in subnets.items() if "ClientsSubnet" in k}
+    assert sorted(p["CidrBlock"] for p in clients.values()) == sorted(
+        client_subnet_cidrs("172.20.0.0/16", n)
+    )
+    assert not any(p.get("MapPublicIpOnLaunch") for p in clients.values())
+    # The Public and Private subnets keep their ranges and logical ids.
+    before = {
+        k: r["Properties"]["CidrBlock"]
+        for k, r in off["Resources"].items()
+        if r["Type"] == "AWS::EC2::Subnet"
+    }
+    assert {k: subnets[k]["CidrBlock"] for k in before} == before
+    # Each Clients subnet's default route goes to a NAT gateway, never the IGW.
+    routes = [
+        r["Properties"]
+        for k, r in res.items()
+        if r["Type"] == "AWS::EC2::Route" and "ClientsSubnet" in k
+    ]
+    assert len(routes) == n
+    assert all("NatGatewayId" in r and "GatewayId" not in r for r in routes)
+
+
+def test_runtimes_endpoints_and_published_ids_stay_on_the_private_subnets():
+    # The Clients subnets share the Private subnets' CDK type; every selection must
+    # name the group, or the runtimes, the endpoints and the use case's ALB (placed
+    # from networking/private-subnet-ids) would land in a Clients subnet.
+    _, off = _network_template()
+    stack, on = _network_template(client_subnets=True)
+
+    def endpoint_subnets(t):
+        return {
+            k: r["Properties"].get("SubnetIds")
+            for k, r in t["Resources"].items()
+            if r["Type"] == "AWS::EC2::VPCEndpoint"
+        }
+
+    assert endpoint_subnets(on) == endpoint_subnets(off)
+    private_ids = stack.resolve(stack.private_subnet_ids)
+    assert all("PrivateSubnet" in json.dumps(i) for i in private_ids)
+    params = {
+        r["Properties"]["Name"]: json.dumps(r["Properties"]["Value"])
+        for r in on["Resources"].values()
+        if r["Type"] == "AWS::SSM::Parameter"
+    }
+    assert "ClientsSubnet" not in params["/p/e/networking/private-subnet-ids"]
+    assert "ClientsSubnet" in params["/p/e/networking/client-subnet-ids"]
+    assert "/p/e/networking/client-subnet-ids" not in {
+        r["Properties"]["Name"]
+        for r in off["Resources"].values()
+        if r["Type"] == "AWS::SSM::Parameter"
+    }
+
+
+def test_a_client_in_a_client_subnet_is_accepted_by_the_use_case():
+    pytest.importorskip("aws_cdk")
+    from infra_utils.platform_config import client_subnet_cidrs
+
+    cdk = pytest.importorskip("aws_cdk")
+    vpc = "172.20.0.0/16"
+    clients = client_subnet_cidrs(vpc)
+    raw = _raw(client_cidrs=[clients[0]])
+    raw.pop("trusted_proxies")
+    env = cdk.Environment(account="111111111111", region="us-east-1")
+    app = cdk.App()
+    cdk.Stack(app, "p-e-gateway", env=env)
+    ctx = {
+        "project": "p",
+        "environment": "e",
+        "prefix": "p-e",
+        "ssm_prefix": "/p/e",
+        "region": "us-east-1",
+        "cdk_env": env,
+        "vpc_cidr": vpc,
+        "private_subnet_cidrs": private_subnet_cidrs(vpc),
+        "public_subnet_cidrs": public_subnet_cidrs(vpc),
+        "client_subnet_cidrs": clients,
+    }
+    _stack_module().build(app, ctx, raw)  # accepted
+    # Without the Clients subnets that range is unused VPC space: refused.
+    ctx["client_subnet_cidrs"] = []
+    with pytest.raises(ValueError, match="routes its whole range locally"):
+        _stack_module().build(cdk.App(), ctx, raw)
