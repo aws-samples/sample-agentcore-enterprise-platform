@@ -30,12 +30,14 @@ from infra_utils.platform_config import (
     PlatformConfig,
     apply_environment_overrides,
     cedar_findings,
+    client_subnet_cidrs,
     gateway_tool_configs,
     gateway_tool_errors,
     load_platform_config,
     migration_production_error,
     parse_vpc_cidr,
     private_subnet_cidrs,
+    public_subnet_cidrs,
     resolve_deployment_mode,
     resolve_synth_region,
     to_env,
@@ -126,6 +128,9 @@ enable_networking = cfg("enable_networking", "ENABLE_NETWORKING", "false") == "t
 # The VPC range (platform.yaml security.vpc_cidr). Validated here too, because a
 # -c vpc_cidr or $VPC_CIDR bypasses the manifest's own check.
 vpc_cidr = str(parse_vpc_cidr(cfg("vpc_cidr", "VPC_CIDR", VPC_CIDR_DEFAULT)))
+enable_client_subnets = (
+    cfg("client_subnets", "ENABLE_CLIENT_SUBNETS", "false") == "true"
+)
 enable_security = cfg("enable_security", "ENABLE_SECURITY", "false") == "true"
 enable_a2a = cfg("enable_a2a", "ENABLE_A2A", "true") == "true"
 
@@ -499,6 +504,7 @@ if enable_networking and not is_fed_platform:
         project_name=project,
         environment=env_name,
         vpc_cidr=vpc_cidr,
+        client_subnets=enable_client_subnets,
         enable_vpc_endpoints=True,
         org_id=org_id,
         migration_private_dependencies=migration_private_dependencies,
@@ -952,6 +958,22 @@ if platform_config and platform_config.use_cases:
         "vpc_cidr": vpc_cidr if networking_stack else "",
         "private_subnet_cidrs": (
             private_subnet_cidrs(
+                vpc_cidr, len(networking_azs) if networking_azs else DEFAULT_MAX_AZS
+            )
+            if networking_stack
+            else []
+        ),
+        # Where a client inside the VPC may sit (a test desktop or bastion): the
+        # Clients subnets (security.client_subnets), and the public subnets.
+        "client_subnet_cidrs": (
+            client_subnet_cidrs(
+                vpc_cidr, len(networking_azs) if networking_azs else DEFAULT_MAX_AZS
+            )
+            if networking_stack and enable_client_subnets
+            else []
+        ),
+        "public_subnet_cidrs": (
+            public_subnet_cidrs(
                 vpc_cidr, len(networking_azs) if networking_azs else DEFAULT_MAX_AZS
             )
             if networking_stack

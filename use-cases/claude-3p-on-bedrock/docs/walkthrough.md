@@ -53,6 +53,16 @@ network, never over the internet.
 
 The platform doesn't create the VPN or these routes for you.
 
+**No VPN yet?** A machine inside the platform VPC reaches the gateway without one,
+for a demo or a pilot. Set `security.client_subnets: true`: the VPC gets one
+"Clients" subnet per Availability Zone (`10.0.4.0/24` and `10.0.5.0/24` with the
+default network) that reaches the internet through the NAT gateway and has no
+public IPs. Put a desktop there, open it with Systems Manager Fleet Manager (no
+inbound ports), and list the Clients subnets in `client_cidrs`. Prefer them to the
+public subnets: accounts with VPC Block Public Access in ingress mode drop internet
+replies to machines in public subnets. The private subnets can't hold clients: the
+gateway trusts them as proxies.
+
 Give the wizard the networks developers connect from, such as the VPN client
 pool, not every range that is routed to the VPC. It accepts IPv4 ranges from
 `/8` up to `/32`, and refuses wider ones like `0.0.0.0/0`.

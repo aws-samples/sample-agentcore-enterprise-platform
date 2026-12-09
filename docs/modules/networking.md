@@ -27,7 +27,7 @@ Off by default.
 |---|---|
 | VPC | `security.vpc_cidr` (default `10.0.0.0/16`), max 2 AZs, 1 NAT gateway (one per AZ in production mode) |
 | Flow logs | Production mode only: all traffic to `/aws/vpc/<prefix>-flow-logs`, retention from `log_retention_days` |
-| Subnets | One public + one private (`PRIVATE_WITH_EGRESS`) `/24` per AZ |
+| Subnets | One public + one private (`PRIVATE_WITH_EGRESS`) `/24` per AZ, plus one Clients subnet per AZ with `security.client_subnets` |
 | Runtime security group | No inbound rules; egress limited to TCP 443 (every dependency — Bedrock, AgentCore, Secrets Manager, ECR, CloudWatch Logs — is HTTPS) |
 | Interface endpoints | Bedrock Runtime, ECR (API + Docker), CloudWatch Logs, AgentCore Gateway (`com.amazonaws.<region>.bedrock-agentcore.gateway`) |
 | Gateway endpoint | S3 (free; ECR image layers live in S3) |
@@ -41,6 +41,7 @@ Off by default.
 |---|---|---|---|
 | `security.networking` | `ENABLE_NETWORKING` | `false` | Creates the stack and puts runtimes in VPC mode |
 | `security.vpc_cidr` | `VPC_CIDR` | `10.0.0.0/16` | The VPC range: a private `/16` to `/20`. Pick it before the first deploy and keep it clear of every network that reaches the platform; changing it later replaces the VPC and everything in it |
+| `security.client_subnets` | `ENABLE_CLIENT_SUBNETS` | `false` | Adds one `/24` Clients subnet per AZ for machines people work on in the VPC (test desktop, bastion): internet through the NAT gateway, no public IPs. Publishes `/<project>/<env>/networking/client-subnet-ids` |
 | `security.org_id` | `ORG_ID` | *(empty)* | Renders the org-scoped endpoint policy; **without it the AgentCore endpoint is created with no policy at all** |
 
 `enable_vpc_endpoints=True` is a constructor parameter that `app.py` does not

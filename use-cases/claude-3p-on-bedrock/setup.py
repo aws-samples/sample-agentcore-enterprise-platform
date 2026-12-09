@@ -50,8 +50,10 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
 from infra_utils.platform_config import (
     VPC_CIDR_DEFAULT,
+    client_subnet_cidrs,
     parse_vpc_cidr,
     private_subnet_cidrs,
+    public_subnet_cidrs,
 )
 
 USE_CASE = "claude-3p-on-bedrock"
@@ -206,8 +208,61 @@ def platform_vpc(raw: dict | None) -> str:
 
 
 def overlaps_platform_vpc(cidrs: list[str], vpc: str = VPC_CIDR_DEFAULT) -> list[str]:
+    """Ranges that overlap the VPC range at all (used to pick a VPC range)."""
     net = ipaddress.ip_network(vpc)
     return [c for c in cidrs if ipaddress.ip_network(c, strict=False).overlaps(net)]
+
+
+def client_homes(vpc: str, clients: bool = False) -> list[str]:
+    """Where an in-VPC client may sit: the Clients subnets (security.client_subnets)
+    and the public subnets."""
+    return [*(client_subnet_cidrs(vpc) if clients else []), *public_subnet_cidrs(vpc)]
+
+
+def in_public_subnets(
+    cidrs: list[str], vpc: str = VPC_CIDR_DEFAULT, clients: bool = False
+) -> list[str]:
+    """Client ranges inside the VPC's client or public subnets: in-VPC clients."""
+    public = [ipaddress.ip_network(p) for p in client_homes(vpc, clients)]
+    return [
+        c
+        for c in cidrs
+        if any(ipaddress.ip_network(c, strict=False).subnet_of(p) for p in public)
+    ]
+
+
+def client_problems(
+    cidrs: list[str], vpc: str = VPC_CIDR_DEFAULT, clients: bool = False
+) -> list[str]:
+    return gc.client_network_problems(
+        cidrs,
+        vpc,
+        private_subnet_cidrs(vpc),
+        public_subnet_cidrs(vpc),
+        client_subnet_cidrs(vpc) if clients else [],
+    )
+
+
+def has_client_subnets(raw: dict | None) -> bool:
+    return bool(((raw or {}).get("security") or {}).get("client_subnets"))
+
+
+def clashes_with_vpc(
+    cidrs: list[str], vpc: str = VPC_CIDR_DEFAULT, clients: bool = False
+) -> list[str]:
+    """Ranges a different VPC range fixes: they overlap the VPC outside its subnets."""
+    net = ipaddress.ip_network(vpc)
+    private = [ipaddress.ip_network(p) for p in private_subnet_cidrs(vpc)]
+
+    def in_private(c: str) -> bool:  # a VPC subnet: moving the VPC doesn't fix it
+        n = ipaddress.ip_network(c, strict=False)
+        return n.subnet_of(net) and any(n.overlaps(p) for p in private)
+
+    return [
+        c
+        for c in overlaps_platform_vpc(cidrs, vpc)
+        if c not in in_public_subnets([c], vpc, clients) and not in_private(c)
+    ]
 
 
 def suggest_vpc_cidr(client_cidrs: list[str]) -> str:
@@ -708,7 +763,25 @@ class Wizard:
                     f"{broad} are too broad (wider than /{gc.MIN_CLIENT_PREFIX}): "
                     "list the networks developers connect from"
                 )
-            return None
+            # Clients inside the VPC must stay out of its private subnets (the
+            # gateway's trusted proxies). A clash with the VPC is handled next, by
+            # offering another VPC range.
+            # A range in the VPC's private subnets can't be fixed by moving the VPC
+            # here (it is a VPC subnet): refuse it. A clash is handled next, by
+            # offering another VPC range.
+            vpc = platform_vpc(self.raw)
+            private = [ipaddress.ip_network(p) for p in private_subnet_cidrs(vpc)]
+            bad = [
+                c
+                for c in items
+                if any(ipaddress.ip_network(c).overlaps(p) for p in private)
+                and ipaddress.ip_network(c).subnet_of(ipaddress.ip_network(vpc))
+            ]
+            return (
+                client_problems(bad, vpc, has_client_subnets(self.raw))[0]
+                if bad
+                else None
+            )
 
         conf["client_cidrs"] = self.ui.ask_list(
             "Networks developers connect from, comma-separated CIDRs (e.g. 172.16.0.0/16)",
@@ -724,7 +797,7 @@ class Wizard:
         (security.vpc_cidr). trusted_proxies is not asked: the stack derives it from
         the VPC range, and a stale explicit one is dropped."""
         vpc = platform_vpc(self.raw)
-        clash = overlaps_platform_vpc(client_cidrs, vpc)
+        clash = clashes_with_vpc(client_cidrs, vpc, has_client_subnets(self.raw))
         if clash:
             print(
                 f"\n  ! {clash} overlap the platform VPC {vpc}: traffic to them would stay\n"
@@ -765,7 +838,15 @@ class Wizard:
                 "platform VPC range",
             )
         else:
-            print(f"  platform VPC {vpc}: no overlap with the networks above")
+            inside = in_public_subnets(client_cidrs, vpc, has_client_subnets(self.raw))
+            print(
+                f"  platform VPC {vpc}: no clash with the networks above"
+                + (
+                    f"; {inside} are in the VPC's client or public subnets (in-VPC clients, e.g. a test desktop)"
+                    if inside
+                    else ""
+                )
+            )
         explicit = self.existing.get("trusted_proxies") or []
         net = ipaddress.ip_network(vpc)
         if explicit and all(ipaddress.ip_network(p).subnet_of(net) for p in explicit):
@@ -1569,11 +1650,11 @@ def check(manifest: Path) -> int:
     )
     try:
         parse_vpc_cidr(vpc)
-        clash = overlaps_platform_vpc(cfg.client_cidrs, vpc)
+        problems = client_problems(cfg.client_cidrs, vpc, has_client_subnets(raw))
         record_result(
-            "FAIL" if clash else "PASS",
+            "FAIL" if problems else "PASS",
             f"client_cidrs vs platform VPC {vpc}"
-            + (f": overlap {clash} (set security.vpc_cidr)" if clash else ""),
+            + (f": {'; '.join(problems)}" if problems else ""),
         )
         outside = [
             p

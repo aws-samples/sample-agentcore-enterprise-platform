@@ -1433,6 +1433,30 @@ def parse_vpc_cidr(value: str) -> ipaddress.IPv4Network:
     return net
 
 
+def public_subnet_cidrs(vpc_cidr: str, az_count: int = 2) -> list[str]:
+    """The public subnets the network stack creates in `vpc_cidr` (one /24 per AZ,
+    allocated first). Checked against the synthesized stack in tests/test_vpc_cidr.py."""
+    base = parse_vpc_cidr(vpc_cidr)
+    subnets = list(base.subnets(new_prefix=24))
+    if len(subnets) < 2 * az_count:
+        raise ValueError(
+            f"security.vpc_cidr {vpc_cidr!r} is too small for {az_count} AZs"
+        )
+    return [str(s) for s in subnets[:az_count]]
+
+
+def client_subnet_cidrs(vpc_cidr: str, az_count: int = 2) -> list[str]:
+    """The Clients subnets (security.client_subnets), allocated after the Public and
+    Private ones. Checked against the synthesized stack in tests/test_vpc_cidr.py."""
+    base = parse_vpc_cidr(vpc_cidr)
+    subnets = list(base.subnets(new_prefix=24))
+    if len(subnets) < 3 * az_count:
+        raise ValueError(
+            f"security.vpc_cidr {vpc_cidr!r} is too small for {az_count} AZs"
+        )
+    return [str(s) for s in subnets[2 * az_count : 3 * az_count]]
+
+
 def private_subnet_cidrs(vpc_cidr: str, az_count: int = 2) -> list[str]:
     """The private subnets the network stack creates in `vpc_cidr`.
 
@@ -1454,6 +1478,9 @@ class SecurityConfig(BaseModel):
     # replaces the VPC and everything in it. It must not overlap the networks
     # that reach the platform (VPN, Direct Connect, peered VPCs).
     vpc_cidr: str = VPC_CIDR_DEFAULT
+    # One /24 "Clients" subnet per AZ for machines people work on inside the VPC
+    # (a test desktop, a bastion). Internet through the NAT gateway, no public IPs.
+    client_subnets: bool = False
     cloudtrail_alerting: bool = False  # the security stack (trail + alerting)
     resource_policies: bool = False
     egress_filter: bool = False
@@ -1499,6 +1526,15 @@ class SecurityConfig(BaseModel):
             )
         _refuse_placeholders(security_org_placeholders(v))
         return v
+
+    @model_validator(mode="after")
+    def _client_subnets_need_the_vpc(self) -> SecurityConfig:
+        if self.client_subnets and not self.networking:
+            raise ValueError(
+                "security.client_subnets adds subnets to the platform VPC: set "
+                "security.networking: true"
+            )
+        return self
 
     @model_validator(mode="after")
     def _traceability_needs_trail(self) -> SecurityConfig:
@@ -2964,6 +3000,7 @@ def apply_environment_overrides(
         "ENABLE_A2A": ("agents", "a2a"),
         "USE_LONG_TERM_MEMORY": ("agents", "memory", "long_term"),
         "ENABLE_NETWORKING": ("security", "networking"),
+        "ENABLE_CLIENT_SUBNETS": ("security", "client_subnets"),
         "ENABLE_SECURITY": ("security", "cloudtrail_alerting"),
         "ENABLE_RESOURCE_POLICIES": ("security", "resource_policies"),
         "ENABLE_EGRESS_FILTER": ("security", "egress_filter"),
@@ -3082,6 +3119,7 @@ def _base_env(config: PlatformConfig) -> dict[str, str]:
         "ENABLE_WEB_SEARCH": str(config.web_search_enabled).lower(),
         "ENABLE_NETWORKING": str(config.security.networking).lower(),
         "VPC_CIDR": config.security.vpc_cidr,
+        "ENABLE_CLIENT_SUBNETS": str(config.security.client_subnets).lower(),
         "ENABLE_SECURITY": str(config.security.cloudtrail_alerting).lower(),
         "ENABLE_RESOURCE_POLICIES": str(config.security.resource_policies).lower(),
         "ENABLE_EGRESS_FILTER": str(config.security.egress_filter).lower(),
@@ -3923,7 +3961,16 @@ def design_plan(config: PlatformConfig, account: str = "") -> list[str]:
     lines += [f"  {s}" for s in stacks]
 
     if config.security.networking:
-        lines += ["", f"Network: VPC {config.security.vpc_cidr}"]
+        lines += [
+            "",
+            f"Network: VPC {config.security.vpc_cidr}"
+            + (
+                ", client subnets "
+                + ", ".join(client_subnet_cidrs(config.security.vpc_cidr))
+                if config.security.client_subnets
+                else ""
+            ),
+        ]
     on = [
         name
         for name, flag in (
