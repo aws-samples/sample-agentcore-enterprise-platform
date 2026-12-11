@@ -346,6 +346,7 @@ def parse_runtime_response(body: str) -> tuple[str, list[dict[str, str]]]:
     body = body[:MAX_RESPONSE_CHARS]
     trace: list[dict[str, str]] = []
     text_deltas: list[str] = []
+    seen_tool_calls: set[str] = set()
 
     if body.startswith("AGENT TEXT:"):
         raw = body.removeprefix("AGENT TEXT:").strip()
@@ -396,6 +397,40 @@ def parse_runtime_response(body: str) -> tuple[str, list[dict[str, str]]]:
                     ),
                 }
             )
+        elif str(kind).lower() in {"aimessagechunk", "aimessage", "ai"}:
+            # LangChain/LangGraph: the tool name arrives on the first
+            # tool_call_chunk and again in tool_calls once aggregated, so
+            # de-duplicate by call id. Only the name is read, never the args.
+            for call in [
+                *(event.get("tool_call_chunks") or []),
+                *(event.get("tool_calls") or []),
+            ]:
+                if not isinstance(call, dict) or not call.get("name"):
+                    continue
+                call_key = call.get("id") or call["name"]
+                if call_key in seen_tool_calls:
+                    continue
+                seen_tool_calls.add(call_key)
+                trace.append(
+                    {
+                        "kind": "tool",
+                        "label": _safe_trace_label(call["name"], "Tool call"),
+                    }
+                )
+        elif str(kind).lower() == "tool":
+            # LangChain ToolMessage: show which tool returned, never its content.
+            trace.append(
+                {
+                    "kind": "error" if event.get("status") == "error" else "tool",
+                    "label": _safe_trace_label(
+                        f"{event.get('name') or 'Tool'} result", "Tool result"
+                    ),
+                }
+            )
+        elif event.get("status") == "error":
+            # Agent-level error envelope ({"status": "error", "error": ...}).
+            # The message can carry account details, so show a fixed label.
+            trace.append({"kind": "error", "label": "Runtime error"})
         if len(trace) >= MAX_TRACE_EVENTS:
             break
     if text_deltas:

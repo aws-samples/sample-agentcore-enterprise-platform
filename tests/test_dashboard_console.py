@@ -263,6 +263,62 @@ def test_runtime_response_exposes_text_and_metadata_only_trace():
     assert "must-not-appear" not in json.dumps(trace)
 
 
+def test_langgraph_tool_calls_appear_once_without_args_or_results():
+    canary = "SECRET-CANARY-MUST-NOT-RENDER"
+    events = [
+        {
+            "type": "AIMessageChunk",
+            "content": [{"type": "text", "text": "Let me check."}],
+            "tool_call_chunks": [
+                {"name": "execute_python", "args": "", "id": "call-1", "index": 1}
+            ],
+        },
+        {
+            "type": "AIMessageChunk",
+            "content": [],
+            "tool_call_chunks": [
+                {"name": None, "args": canary, "id": None, "index": 1}
+            ],
+        },
+        {
+            "type": "AIMessageChunk",
+            "content": [],
+            "tool_calls": [
+                {"name": "execute_python", "args": {"code": canary}, "id": "call-1"}
+            ],
+        },
+        {
+            "type": "tool",
+            "name": "execute_python",
+            "tool_call_id": "call-1",
+            "status": "success",
+            "content": canary,
+        },
+        {"type": "AIMessageChunk", "content": [{"type": "text", "text": " Done."}]},
+    ]
+    body = "\n".join(f"data: {json.dumps(e)}" for e in events)
+    output, trace = server.parse_runtime_response(body)
+    assert output == "Let me check. Done."
+    assert trace == [
+        {"kind": "tool", "label": "execute_python"},
+        {"kind": "tool", "label": "execute_python result"},
+    ]
+    assert canary not in output
+    assert canary not in json.dumps(trace)
+
+
+def test_agent_error_envelope_shows_fixed_label_only():
+    detail = "AccessDeniedException for account 111122223333"
+    body = (
+        'data: {"type":"AIMessageChunk","content":[{"type":"text","text":"Ready."}]}\n'
+        f"data: {json.dumps({'status': 'error', 'error': detail})}"
+    )
+    output, trace = server.parse_runtime_response(body)
+    assert output == "Ready."
+    assert trace == [{"kind": "error", "label": "Runtime error"}]
+    assert detail not in json.dumps(trace)
+
+
 def test_agent_text_wrappers_are_normalized():
     assert server.parse_runtime_response("AGENT TEXT: 'hello'") == ("hello", [])
     assert server.parse_runtime_response("AGENT TEXT: hello") == ("hello", [])
