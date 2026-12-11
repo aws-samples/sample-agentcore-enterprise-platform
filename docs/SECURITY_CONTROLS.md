@@ -332,6 +332,7 @@ These controls follow from the deployment mode, not from a preset key:
 | CloudTrail CMK key policy allows `cloudtrail.amazonaws.com` `kms:GenerateDataKey*` / `kms:DescribeKey`, conditioned on `aws:SourceArn` (this trail) and `kms:EncryptionContext:aws:cloudtrail:arn` | `stacks/security_stack.py` |
 | CloudTrail bucket S3 Block Public Access (all four settings; every mode) | `stacks/security_stack.py` |
 | Gateway role `kms:CreateGrant` on the gateway CMK with `kms:GrantIsForAWSResource=true` (whenever a gateway CMK is set) | `stacks/gateway_stack.py` |
+| Orchestrator runtime role `kms:Decrypt` / `kms:GenerateDataKey` / `kms:DescribeKey` on the memory CMK only, conditioned on `kms:ViaService` = `bedrock-agentcore.<region>.amazonaws.com` (whenever memory uses the security CMK). AgentCore Memory calls KMS with the caller's identity, so without it `CreateEvent` fails with `Unable to perform KMS operations` | `stacks/runtime_stack.py` |
 | One NAT gateway per AZ (workshop keeps one) | `stacks/networking_stack.py` |
 | VPC flow logs (ALL traffic) to CloudWatch Logs with `log_retention_days` retention | `stacks/networking_stack.py` |
 | Observability CMK encrypting the alarm/alert SNS topics and the runtime/gateway/memory log groups | `stacks/observability_stack.py` |

@@ -54,6 +54,11 @@ All notable changes to the accelerator are recorded here.
   stack now depends on the core stacks its manifest `requires`, so
   `cdk deploy --all` deploys them first. The dependency sets deploy order only
   and adds no cross-stack references.
+- Memory writes no longer fail with `AccessDeniedException ... Unable to
+  perform KMS operations` when memory is encrypted with the security stack's
+  CMK (for example the `platform-team` preset). The orchestrator runtime role
+  now gets `kms:Decrypt`, `kms:GenerateDataKey` and `kms:DescribeKey` on that
+  key only, through AgentCore only.
 
 ### Changed
 

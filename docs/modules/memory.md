@@ -115,8 +115,12 @@ into the orchestrator runtime's environment.
 - **Encryption at rest with a CMK is opt-in**, and rides on the security stack
   (`security.cloudtrail_alerting` / `ENABLE_SECURITY`): when that stack
   exists, its KMS key ARN is passed as `encryption_key_arn`; otherwise the
-  memory uses the service default. Enforcing CMK-only memory across an
-  organization is an SCP (`control-library/scp/memory/enforce-cmk.json`,
+  memory uses the service default. AgentCore Memory uses the key with the
+  caller's identity, so the orchestrator runtime role gets `kms:Decrypt`,
+  `kms:GenerateDataKey` and `kms:DescribeKey` on that key only, through
+  AgentCore only (`kms:ViaService`). Any other role that writes or reads
+  events on a CMK-encrypted memory needs the same grant. Enforcing CMK-only
+  memory across an organization is an SCP (`control-library/scp/memory/enforce-cmk.json`,
   applied via `control-library/terraform/org-guardrails/`), not something this stack does —
   see [Security controls](../SECURITY_CONTROLS.md) and
   [TESTING.md](../TESTING.md) items B2/B4.
