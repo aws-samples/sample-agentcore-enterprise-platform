@@ -33,6 +33,13 @@ All notable changes to the accelerator are recorded here.
 
 ### Fixed
 
+- The Dashboard Playground trace panel now shows tool calls for
+  `langgraph-agent`. It read only AG-UI and Strands tool events, so LangChain
+  `tool_calls` / `tool_call_chunks` and `tool` result messages were dropped and
+  the panel showed only "Runtime response received". It now shows one event per
+  tool call (name only, de-duplicated by call id) and one "<tool> result" event
+  per result (content never shown). An agent `{"status": "error"}` envelope now
+  shows as a fixed "Runtime error" event, without the error text.
 - `deploy.sh` and `deploy.sh doctor` now require bash 4.4. Bash 4.2 (Amazon
   Linux 2, RHEL 7) passed doctor, then `deploy` stopped with
   `M2M_ROTATION_CONTEXT_ARGS[@]: unbound variable`. Bash before 4.4 treats an
