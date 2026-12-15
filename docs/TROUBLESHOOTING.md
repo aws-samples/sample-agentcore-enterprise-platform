@@ -40,6 +40,8 @@ during development or a live workshop run, not a hypothetical.
 | `batch-get-traces` returns nothing | [1% sampling](#aws-xray-batch-get-traces-returns-nothing-for-my-trace) |
 | Destroy fails on an export | [Teardown order](#destroy---stack-fails-with-export--cannot-be-deleted) |
 | Networking destroy fails on ENIs | [ENI drain](#destroying-the-networking-stack-fails-on-subnets-or-security-groups) |
+| Client VPN connects, but nothing in the VPC answers | [Client VPN reach](#client-vpn-connects-but-nothing-in-the-vpc-answers) |
+| TLS over Client VPN hangs after TCP connects | [MSS clamp](#tls-over-client-vpn-hangs-after-the-tcp-connect) |
 | `enable_resource_policies` needs ORG_ID | [ORG_ID](#enable_resource_policiestrue-requires-an-aws-organizations-id) |
 | Model access denied / model not found | [Bedrock models](#bedrock-says-the-model-is-not-available-or-access-is-denied) |
 | Redeploy changed nothing | [Image tags](#i-changed-agent-code-and-the-redeploy-changed-nothing) |
@@ -354,6 +356,40 @@ read the container log, or inspect the role's policy directly:
 ```bash
 aws iam list-role-policies --role-name <project>-orchestrator-role
 ```
+
+---
+
+## Client VPN
+
+### Client VPN connects, but nothing in the VPC answers
+
+Check in this order, from the connected laptop:
+
+```bash
+dig +short <hostname>                 # private 10.x answers mean the VPC resolver is in use
+route -n get <private-ip>             # interface should be the VPN tunnel (utunN on macOS)
+curl -sv --max-time 10 https://<hostname>/healthz
+```
+
+- **No answer from `dig`:** the record is not in a zone the VPC resolver
+  serves, for example a use case in `dns.mode: customer`. Only Route 53 private
+  zones associated with the platform VPC, and public names, resolve for VPN
+  laptops.
+- **Timeout:** the target never opted in. Laptops reach only the resolver, the
+  interface endpoints and targets that allow
+  `networking/client-vpn/security-group-id` **and** add an egress rule from it
+  (claude-3p: `client_vpn_access: true`). A target that allows the whole VPC
+  range is still not reachable.
+- **Bare `openvpn` on macOS, no route:** add `route <vpc-base> <netmask>`
+  to the profile and run it with `sudo`. The AWS VPN Client installs the
+  pushed route itself.
+
+### TLS over Client VPN hangs after the TCP connect
+
+The server's certificate chain is larger than the tunnel MTU and is dropped.
+Profiles from `scripts/client_vpn.py profile` already add `tun-mtu 1300` and
+`mssfix 1200`; a profile exported by hand from the console does not. Add both
+lines, or export it again with the script.
 
 ---
 

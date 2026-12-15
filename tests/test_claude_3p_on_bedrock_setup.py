@@ -768,3 +768,37 @@ def test_client_subnets_hold_in_vpc_clients_only_when_enabled():
     assert setup.in_public_subnets(["10.0.4.0/24"]) == []  # not created: unused space
     assert setup.clashes_with_vpc(["10.0.4.0/24"], clients=True) == []
     assert setup.clashes_with_vpc(["10.0.4.0/24"]) == ["10.0.4.0/24"]
+
+
+_WITH_VPN = _PINNED.replace(
+    "security:\n",
+    "security:\n  client_subnets: true\n  client_vpn: {client_cidr: 10.200.0.0/22}\n",
+    1,
+)
+
+
+_CIDRS = {"hostname": "claude.corp.example.com", "client_cidrs": ["172.16.0.0/16"]}
+
+
+@pytest.mark.parametrize(
+    "text,answers,want_vpn",
+    [
+        # A platform Client VPN, no answer: stays off, even with --yes.
+        (_WITH_VPN, _CIDRS, False),
+        # Only an explicit true turns it on.
+        (_WITH_VPN, {**_CIDRS, "client_vpn_access": True}, True),
+        (_WITH_VPN, {**_CIDRS, "client_vpn_access": False}, False),
+        # No platform VPN: never written, whatever the answers say.
+        (_PINNED, {**_CIDRS, "client_vpn_access": True}, False),
+    ],
+)
+def test_wizard_client_vpn_access_is_off_unless_set_to_true(
+    tmp_path, monkeypatch, text, answers, want_vpn
+):
+    w, _ = _vpc_wizard(tmp_path, monkeypatch, answers=dict(answers), text=text)
+    w.ui.assume_yes = True
+    w.step_hostname()
+    assert ("client_vpn_access" in w.cfg) is want_vpn
+    assert w.cfg.get("client_vpn_access", False) is want_vpn
+    # client_cidrs is asked and kept the same way either way.
+    assert w.cfg["client_cidrs"] == ["172.16.0.0/16"]

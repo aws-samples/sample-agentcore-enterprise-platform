@@ -63,6 +63,19 @@ public subnets: accounts with VPC Block Public Access in ingress mode drop inter
 replies to machines in public subnets. The private subnets can't hold clients: the
 gateway trusts them as proxies.
 
+**Laptops for a workshop or pilot, without a corporate VPN?** Turn on the
+platform's AWS Client VPN (`security.client_vpn`, non-production only;
+see [Connect people to the platform](../../../docs/how-it-works.md#connect-people-to-the-platform))
+and set `client_vpn_access: true` here (off unless you set it). The ALB then
+also admits the VPN's security group on 443; `client_cidrs` is unchanged and
+still required. Whenever the platform has a Client VPN, synth also refuses a
+`client_cidrs` range that overlaps `security.client_vpn.client_cidr`. With `gateway_ip_allowlist`, the
+gateway also allows the Clients subnets, because Client VPN source-NATs to its
+interfaces there. Laptops get DNS from the VPC resolver, so `dns.mode: route53`
+resolves for them; with `dns.mode: customer` the record must also resolve from
+the VPC. In production, keep the Site-to-Site VPN, Transit Gateway or Direct
+Connect path above.
+
 Give the wizard the networks developers connect from, such as the VPN client
 pool, not every range that is routed to the VPC. It accepts IPv4 ranges from
 `/8` up to `/32`, and refuses wider ones like `0.0.0.0/0`.
@@ -299,6 +312,9 @@ expected; see [Show each model once](changes.md#show-each-model-only-once-in-cla
 | Connection times out | Check routes both ways and the firewall, and that the laptop's range is in the corporate ranges you gave the wizard |
 | Entra `AADSTS50011` | The redirect URI must be exactly `https://<hostname>/oauth/callback`, platform **Web** |
 | Entra `AADSTS50105` | Assign the person to the app |
+| Claude Desktop or `/login`: `access_denied`, with no Entra error shown | The real reason is in the gateway's log, `/<project>/<env>/use-cases/claude-3p-on-bedrock` in CloudWatch: search for `session.mint` |
+| Gateway log: `AADSTS7000215: Invalid client secret` | Secrets Manager holds something other than the secret's **Value** (often the Secret ID, or a whole copied table row). Store only the Value, then restart the ECS service (`aws ecs update-service --force-new-deployment`): tasks read the secret only when they start |
+| Gateway log: `id_token missing email claim` | Add the `email` optional claim to the app (Token configuration → ID). If the user's **Email** property is empty, set it, or add `email_claim: [email, preferred_username]` under `oidc` to fall back to the sign-in name |
 | Signed in, but the team's models are missing | The App Role value doesn't match exactly (it's case-sensitive) |
 | "The provider rejected a test request" / `403 AccessDenied` | Complete the Bedrock use-case form, or allow Bedrock in every Region your SCP blocks |
 | Sign-in suddenly fails for everyone | The Entra client secret expired: [rotate it](changes.md#rotate-the-entra-client-secret) |

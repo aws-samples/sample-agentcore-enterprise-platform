@@ -55,6 +55,12 @@ Review these before an EBA or customer deployment.
     accelerator release with the manifest, review generated `platform.yaml`
     reference changes during upgrades, and run `design` plus `diff` before
     applying a newer tag.
+13. **Client VPN is non-production people access only.** `security.client_vpn`
+    supports certificate authentication alone: every certificate holder gets
+    the same access, connection logs name a certificate rather than a person,
+    and removing someone means a certificate revocation list. Production mode
+    refuses it; connect production with Site-to-Site VPN, Transit Gateway or
+    Direct Connect from the customer's network team.
 
 Track the remaining production work in the
 [Production Readiness Plan](PRODUCTION_READINESS_PLAN.md) and use the
