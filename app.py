@@ -976,6 +976,21 @@ if platform_config and platform_config.use_cases:
             if networking_stack and enable_client_subnets
             else []
         ),
+        # security.client_vpn is deployed: its security group id is published at
+        # {ssm_prefix}/networking/client-vpn/security-group-id for use cases to allow.
+        "client_vpn": bool(
+            networking_stack and networking_stack.client_vpn_endpoint is not None
+        ),
+        # Addresses the Client VPN hands to laptops; use cases check their own
+        # client networks against it. Empty without security.client_vpn.
+        "client_vpn_cidr": (
+            platform_config.security.client_vpn.client_cidr
+            if networking_stack
+            and networking_stack.client_vpn_endpoint is not None
+            and platform_config
+            and platform_config.security.client_vpn
+            else ""
+        ),
         "public_subnet_cidrs": (
             public_subnet_cidrs(
                 vpc_cidr, len(networking_azs) if networking_azs else DEFAULT_MAX_AZS

@@ -77,6 +77,7 @@ _WIZARD_OWNED_KEYS = (
     "certificate_arn",
     "certificate_private_ca",
     "client_cidrs",
+    "client_vpn_access",
     "trusted_proxies",
     "oidc",
     "models",
@@ -245,6 +246,10 @@ def client_problems(
 
 def has_client_subnets(raw: dict | None) -> bool:
     return bool(((raw or {}).get("security") or {}).get("client_subnets"))
+
+
+def has_client_vpn(raw: dict | None) -> bool:
+    return bool(((raw or {}).get("security") or {}).get("client_vpn"))
 
 
 def clashes_with_vpc(
@@ -788,6 +793,24 @@ class Wizard:
             self.answers.get("client_cidrs"),
             cidrs_ok,
         )
+        # Off unless chosen. Independent of client_cidrs. --yes and
+        # non-interactive runs never turn it on: only an explicit
+        # client_vpn_access: true in the answers file or an interactive "y" does.
+        vpn = False
+        if has_client_vpn(self.raw):
+            given = self.answers.get("client_vpn_access")
+            if given is not None:
+                vpn = given is True
+            elif self.ui.interactive and not self.ui.assume_yes:
+                vpn = self.ui.confirm(
+                    "The platform has a Client VPN (security.client_vpn, non-production). "
+                    "Also let its users reach the gateway?",
+                    False,
+                )
+        if vpn:
+            conf["client_vpn_access"] = True
+        else:
+            conf.pop("client_vpn_access", None)
         self._platform_network(conf["client_cidrs"])
 
     def _platform_network(self, client_cidrs: list[str]) -> None:

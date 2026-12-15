@@ -21,7 +21,8 @@ Two change paths, deliberately separate:
   * claude_version → the image is rebuilt (CodeBuild ARM64, binary verified
     against Anthropic's GPG-signed manifest) and rolled out.
 
-Platform interface consumed: {ssm}/networking/vpc-id, {ssm}/networking/private-subnet-ids
+Platform interface consumed: {ssm}/networking/vpc-id, {ssm}/networking/private-subnet-ids,
+           {ssm}/networking/client-vpn/security-group-id (client_vpn_access only)
 Published: {ssm}/use-cases/claude-3p-on-bedrock/{public-url,oauth-redirect-uri,
            bootstrap-url,probe-function}
 
@@ -150,6 +151,30 @@ class Claude3pOnBedrockStack(cdk.Stack):
         for i, cidr in enumerate(cfg.client_cidrs):
             alb_sg.add_ingress_rule(
                 ec2.Peer.ipv4(cidr), ec2.Port.tcp(443), f"developers {i}"
+            )
+        if cfg.client_vpn_access:
+            # The platform's Client VPN (security.client_vpn): allow its security
+            # group, not the Clients subnets, so other machines there stay out.
+            vpn_sg = ec2.SecurityGroup.from_security_group_id(
+                self,
+                "ClientVpnSg",
+                ssm.StringParameter.value_for_string_parameter(
+                    self, f"{ctx['ssm_prefix']}/networking/client-vpn/security-group-id"
+                ),
+                mutable=False,
+            )
+            alb_sg.add_ingress_rule(vpn_sg, ec2.Port.tcp(443), "Client VPN users")
+            # The VPN's group allows egress only to targets that opt in, so this
+            # use case adds its own rule to it (removed again with this stack).
+            ec2.CfnSecurityGroupEgress(
+                self,
+                "ClientVpnToAlb",
+                group_id=vpn_sg.security_group_id,
+                ip_protocol="tcp",
+                from_port=443,
+                to_port=443,
+                destination_security_group_id=alb_sg.security_group_id,
+                description=f"Client VPN users to the {USE_CASE} ALB",
             )
         task_sg = ec2.SecurityGroup(
             self,
@@ -403,7 +428,14 @@ class Claude3pOnBedrockStack(cdk.Stack):
         )
         task_def.add_volume(name="config")  # task-scoped, discarded with the task
 
-        rendered = gc.render_gateway_yaml(cfg, self.region)
+        rendered = gc.render_gateway_yaml(
+            cfg,
+            self.region,
+            # Client VPN source-NATs to its interfaces in the Clients subnets.
+            tuple(ctx.get("client_subnet_cidrs") or ())
+            if cfg.client_vpn_access
+            else (),
+        )
         # Base64 so the YAML's ${VAR} references and newlines pass through the
         # task definition untouched (no cfn-lint Fn::Sub ambiguity, no quoting).
         encoded = base64.b64encode(rendered.encode()).decode()
@@ -867,6 +899,16 @@ def platform_network_errors(cfg, ctx: dict) -> list[str]:
         for p in cfg.trusted_proxies
         if not ipaddress.ip_network(p).subnet_of(net)
     ]
+    if vpn := ctx.get("client_vpn_cidr"):
+        # A laptop on that corporate network would get a VPN address it already
+        # routes locally, so its traffic to the VPN pool would be ambiguous.
+        errors += [
+            f"client_cidrs {c} overlaps security.client_vpn.client_cidr {vpn}: pick a "
+            "Client VPN range your corporate networks don't use (it can't change once "
+            "the endpoint exists)"
+            for c in cfg.client_cidrs
+            if ipaddress.ip_network(c).overlaps(ipaddress.ip_network(vpn))
+        ]
     return errors
 
 
@@ -905,6 +947,12 @@ def build(app, ctx: dict, config: dict) -> None:
         raise ValueError(
             f"use_cases.{USE_CASE} in platform.yaml is invalid:\n"
             + "\n".join(f"- {e}" for e in errors)
+        )
+    if cfg.client_vpn_access and not ctx.get("client_vpn"):
+        raise ValueError(
+            f"use_cases.{USE_CASE}.client_vpn_access needs the platform's Client VPN: "
+            "add security.client_vpn to platform.yaml (non-production only), or list "
+            "your developer networks in client_cidrs and remove client_vpn_access"
         )
     stack = Claude3pOnBedrockStack(
         app,
