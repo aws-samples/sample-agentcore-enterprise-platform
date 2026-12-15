@@ -192,6 +192,47 @@ AG-UI variants, or the default orchestrator (a single agent with no tools). Each
 platform interfaces and controls, while its framework code remains in its
 runtime container.
 
+## Connect people to the platform
+
+The platform VPC is private. How people's laptops reach it depends on the
+environment:
+
+| Environment | Path | Who provides it |
+|---|---|---|
+| Workshop, proof of concept, dev account | AWS Client VPN with certificate authentication (`security.client_vpn`) | the platform, on request |
+| Production | Site-to-Site VPN, Transit Gateway or Direct Connect from the corporate network | the customer's network team; the platform does not create it |
+
+With `security.client_vpn`, the endpoint is associated with the VPC's Clients
+subnets (`security.client_subnets`) and hands out DNS from the VPC resolver,
+so Route 53 private hosted zones on the VPC resolve on the laptop. VPN users
+reach, by security group:
+
+- the VPC resolver (DNS);
+- the platform's interface endpoints (`bedrock-runtime`, `ecr.api`, `ecr.dkr`,
+  `logs`, `bedrock-agentcore.gateway`). The resolver gives laptops those
+  names' private IPs, so a connected laptop's calls to these AWS APIs in the
+  platform Region go through the endpoints. IAM and the endpoint policies
+  still decide what a caller may do;
+- a use case's target only when that use case opts in: it allows the security
+  group published at `/{project}/{environment}/networking/client-vpn/security-group-id`
+  and adds the matching egress rule to it. No use case does this yet.
+
+Nothing else in the VPC is reachable, even a target that allows the whole VPC
+range.
+
+```bash
+python scripts/client_vpn.py certs                  # CA, server and client certs; imports the server cert into ACM
+# paste the printed ARN into security.client_vpn, then ./scripts/deploy.sh build
+python scripts/client_vpn.py profile                # writes client1.ovpn for the AWS VPN Client
+python scripts/client_vpn.py certs --client alice   # another laptop, same CA
+```
+
+Keys and profiles stay under `~/.agentcore-client-vpn/`, never in the
+repository. A `.ovpn` file contains a private key: anyone holding it can
+connect. `deployment.mode: production` refuses the block. Client VPN carries
+people, not workloads: `migration.network.connectivity: vpn` means a
+Site-to-Site VPN.
+
 ## Migrate an existing agent
 
 The `migration` profile lands a compatible existing container on AgentCore
