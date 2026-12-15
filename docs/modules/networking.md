@@ -28,12 +28,13 @@ Off by default.
 | VPC | `security.vpc_cidr` (default `10.0.0.0/16`), max 2 AZs, 1 NAT gateway (one per AZ in production mode) |
 | Flow logs | Production mode only: all traffic to `/aws/vpc/<prefix>-flow-logs`, retention from `log_retention_days` |
 | Subnets | One public + one private (`PRIVATE_WITH_EGRESS`) `/24` per AZ, plus one Clients subnet per AZ with `security.client_subnets` |
+| Client VPN | Only with `security.client_vpn` (non-production): endpoint with certificate authentication, associated with the Clients subnets, DNS from the VPC resolver, connection logs to `/aws/vpn/<prefix>-client-vpn`, and a security group that reaches the resolver, the interface endpoints, and use cases that opt in |
 | Runtime security group | No inbound rules; egress limited to TCP 443 (every dependency — Bedrock, AgentCore, Secrets Manager, ECR, CloudWatch Logs — is HTTPS) |
 | Interface endpoints | Bedrock Runtime, ECR (API + Docker), CloudWatch Logs, AgentCore Gateway (`com.amazonaws.<region>.bedrock-agentcore.gateway`) |
 | Gateway endpoint | S3 (free; ECR image layers live in S3) |
 | Endpoint policy | On the AgentCore endpoint, org-scoped via `control-library/vpce/agentcore-in-org.json` — only when `org_id` is set |
-| SSM parameters | `/<project>/<env>/networking/{vpc-id,private-subnet-ids,runtime-security-group-id}` plus `migration-dependency-probe-name` when private migration dependencies are declared |
-| Outputs | `VpcId`, `PrivateSubnetIds`, `RuntimeSecurityGroupId` |
+| SSM parameters | `/<project>/<env>/networking/{vpc-id,private-subnet-ids,runtime-security-group-id}`, `client-subnet-ids` with Clients subnets, `client-vpn/{endpoint-id,security-group-id,client-cidr}` with Client VPN, plus `migration-dependency-probe-name` when private migration dependencies are declared |
+| Outputs | `VpcId`, `PrivateSubnetIds`, `RuntimeSecurityGroupId`, plus `ClientSubnetIds`, `ClientVpnEndpointId` and `ClientVpnSecurityGroupId` when those are on |
 
 ## Configuration
 
@@ -42,6 +43,7 @@ Off by default.
 | `security.networking` | `ENABLE_NETWORKING` | `false` | Creates the stack and puts runtimes in VPC mode |
 | `security.vpc_cidr` | `VPC_CIDR` | `10.0.0.0/16` | The VPC range: a private `/16` to `/20`. Pick it before the first deploy and keep it clear of every network that reaches the platform; changing it later replaces the VPC and everything in it |
 | `security.client_subnets` | `ENABLE_CLIENT_SUBNETS` | `false` | Adds one `/24` Clients subnet per AZ for machines people work on in the VPC (test desktop, bastion): internet through the NAT gateway, no public IPs. Publishes `/<project>/<env>/networking/client-subnet-ids` |
+| `security.client_vpn` | — | *(absent)* | AWS Client VPN for laptops, certificate authentication, non-production only (refused with `deployment.mode: production`). Needs `client_subnets`. See [Connect people to the platform](../how-it-works.md#connect-people-to-the-platform) and `scripts/client_vpn.py` |
 | `security.org_id` | `ORG_ID` | *(empty)* | Renders the org-scoped endpoint policy; **without it the AgentCore endpoint is created with no policy at all** |
 
 `enable_vpc_endpoints=True` is a constructor parameter that `app.py` does not
@@ -88,6 +90,14 @@ an open inbound endpoint).
   AgentCore ENIs no internet route, so the runtimes would lose Bedrock access.
 - To remove the NAT you must first add endpoints for *every* service your
   agents call; the shipped endpoint set is not exhaustive for all patterns.
+- **Client VPN is people access, not workload connectivity.** The endpoint
+  is reachable from the internet; a client certificate is the only gate, and
+  every holder gets the same access (no per-user identity, no group rules).
+  A `.ovpn` file contains a private key. Laptops reach only the VPC resolver,
+  the interface endpoints (their private DNS names resolve to them on the
+  laptop), and targets whose use case opts in. Source NAT means internal
+  services see a Clients subnet address, not the laptop's. Production uses
+  Site-to-Site VPN, Transit Gateway or Direct Connect instead.
 
 ## Verification
 
@@ -108,7 +118,12 @@ deployment contract, and module C runs it as its verification.
 - **Hourly cost.** The NAT gateway and each interface endpoint bill per hour
   whether or not agents run. Production mode runs one NAT per AZ, which adds
   about $32/month per extra NAT (us-east-1) plus data processing. The S3 gateway endpoint is free — without it,
-  ECR layer pulls would bill as NAT data processing.
+  ECR layer pulls would bill as NAT data processing. Client VPN adds an hourly
+  charge per associated subnet (two) whether or not anyone is connected, plus
+  a charge per connection-hour.
+- **Client VPN certificates expire.** `scripts/client_vpn.py certs` issues them
+  for 825 days. Reissue with a new CA and re-import before then; the
+  `client_cidr` can't change once the endpoint exists.
 - **AZ IDs, not AZ names.** AgentCore supports VPC connectivity only in
   specific AZ *IDs* per region (three per region — see `SUPPORTED_ZONE_IDS`
   in `infra_utils/runtime_network.py`), and an AZ *name* like `us-east-1a`

@@ -40,6 +40,8 @@ The following are not automatically changed by this migration path:
 - ECS-on-EC2 or amd64-only targets
 - native mode without the adapter
 - creation of VPN, Transit Gateway, private DNS, or private CA infrastructure
+  (`security.client_vpn` is for people's laptops in non-production; it does
+  not provide `migration.network.connectivity`)
 - customer data, webhook, scheduler, queue, or traffic-router changes
 
 The manifest can explicitly put data copy, trigger shadowing, and canary

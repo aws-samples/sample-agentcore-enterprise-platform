@@ -312,6 +312,9 @@ expected; see [Show each model once](changes.md#show-each-model-only-once-in-cla
 | Connection times out | Check routes both ways and the firewall, and that the laptop's range is in the corporate ranges you gave the wizard |
 | Entra `AADSTS50011` | The redirect URI must be exactly `https://<hostname>/oauth/callback`, platform **Web** |
 | Entra `AADSTS50105` | Assign the person to the app |
+| Claude Desktop or `/login`: `access_denied`, with no Entra error shown | The real reason is in the gateway's log, `/<project>/<env>/use-cases/claude-3p-on-bedrock` in CloudWatch: search for `session.mint` |
+| Gateway log: `AADSTS7000215: Invalid client secret` | Secrets Manager holds something other than the secret's **Value** (often the Secret ID, or a whole copied table row). Store only the Value, then restart the ECS service (`aws ecs update-service --force-new-deployment`): tasks read the secret only when they start |
+| Gateway log: `id_token missing email claim` | Add the `email` optional claim to the app (Token configuration → ID). If the user's **Email** property is empty, set it, or add `email_claim: [email, preferred_username]` under `oidc` to fall back to the sign-in name |
 | Signed in, but the team's models are missing | The App Role value doesn't match exactly (it's case-sensitive) |
 | "The provider rejected a test request" / `403 AccessDenied` | Complete the Bedrock use-case form, or allow Bedrock in every Region your SCP blocks |
 | Sign-in suddenly fails for everyone | The Entra client secret expired: [rotate it](changes.md#rotate-the-entra-client-secret) |
