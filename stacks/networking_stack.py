@@ -359,7 +359,7 @@ class NetworkingStack(cdk.Stack):
           those AWS APIs time out while connected; IAM still decides access;
         - a use case's target, when it opts in: it allows the published group
           (networking/client-vpn/security-group-id) and adds the matching
-          egress rule to it.
+          egress rule to it (claude-3p: client_vpn_access).
         Authorization rules stay at the Private subnets plus the resolver.
         """
         resolver = ipaddress.ip_address(_vpc_resolver(vpc_cidr))

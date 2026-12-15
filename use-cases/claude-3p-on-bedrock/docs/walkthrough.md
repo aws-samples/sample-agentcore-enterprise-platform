@@ -63,6 +63,19 @@ public subnets: accounts with VPC Block Public Access in ingress mode drop inter
 replies to machines in public subnets. The private subnets can't hold clients: the
 gateway trusts them as proxies.
 
+**Laptops for a workshop or pilot, without a corporate VPN?** Turn on the
+platform's AWS Client VPN (`security.client_vpn`, non-production only;
+see [Connect people to the platform](../../../docs/how-it-works.md#connect-people-to-the-platform))
+and set `client_vpn_access: true` here (off unless you set it). The ALB then
+also admits the VPN's security group on 443; `client_cidrs` is unchanged and
+still required. Whenever the platform has a Client VPN, synth also refuses a
+`client_cidrs` range that overlaps `security.client_vpn.client_cidr`. With `gateway_ip_allowlist`, the
+gateway also allows the Clients subnets, because Client VPN source-NATs to its
+interfaces there. Laptops get DNS from the VPC resolver, so `dns.mode: route53`
+resolves for them; with `dns.mode: customer` the record must also resolve from
+the VPC. In production, keep the Site-to-Site VPN, Transit Gateway or Direct
+Connect path above.
+
 Give the wizard the networks developers connect from, such as the VPN client
 pool, not every range that is routed to the VPC. It accepts IPv4 ranges from
 `/8` up to `/32`, and refuses wider ones like `0.0.0.0/0`.
