@@ -39,6 +39,9 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 STATE_ROOT = Path.home() / ".agentcore-client-vpn"
 CLIENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+# Client files share the state directory with the CA and the VPN server, so
+# these names would read or skip their files instead of a client's.
+RESERVED_NAMES = frozenset({"ca", "server"})
 DAYS = 825  # certificate lifetime; reissue with a new CA before it ends
 # Without these, TCP connects but the server's certificate chain is dropped by
 # the tunnel MTU and TLS to the ALB times out (anthropic-on-aws gotcha 3).
@@ -79,6 +82,30 @@ def openssl(*args: str) -> None:
 
 def _private(path: Path) -> None:
     os.chmod(path, 0o600)
+
+
+def is_client_certificate(crt: Path) -> bool:
+    """True when the certificate is for TLS client authentication and is not a CA."""
+    out = subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-in",
+            str(crt),
+            "-noout",
+            "-ext",
+            "extendedKeyUsage,basicConstraints",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    text = out.stdout
+    return (
+        out.returncode == 0
+        and "TLS Web Client Authentication" in text
+        and "CA:TRUE" not in text
+    )
 
 
 def _issue(d: Path, name: str, cn: str, ext: str) -> None:
@@ -226,6 +253,12 @@ def cmd_profile(args) -> int:
         return fail(
             f"no certificate for {args.client!r}: run `client_vpn.py certs --client {args.client}`"
         )
+    if not is_client_certificate(crt):
+        # A profile is handed to a laptop: never embed the CA's or the server's key.
+        return fail(
+            f"{crt} is not a client certificate (no TLS client authentication usage); "
+            "refusing to put its key in a profile"
+        )
     import boto3
 
     param = f"/{m['project']}/{m['environment']}/networking/client-vpn/endpoint-id"
@@ -276,9 +309,16 @@ def main(argv: list[str]) -> int:
             sp.add_argument("--no-import", action="store_true")
         sp.set_defaults(fn=fn)
     args = p.parse_args(argv)
-    if not CLIENT_RE.match(args.client):
+    if not CLIENT_RE.fullmatch(args.client):
         print(
             "error: --client must be lowercase letters, digits and hyphens",
+            file=sys.stderr,
+        )
+        return 2
+    if args.client in RESERVED_NAMES:
+        print(
+            f"error: --client {args.client!r} is reserved for the CA and server "
+            "credentials; pick another name",
             file=sys.stderr,
         )
         return 2

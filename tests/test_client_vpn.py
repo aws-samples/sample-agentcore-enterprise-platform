@@ -269,3 +269,43 @@ def test_certs_issue_a_server_cert_openvpn_accepts_outside_the_repo(tmp_path):
     ).stdout
     assert "Digital Signature" in ext and "Key Encipherment" in ext
     assert "TLS Web Server Authentication" in ext
+
+
+def _run_script(tmp_path, *args):
+    manifest = tmp_path / "platform.yaml"
+    manifest.write_text("project: cvpn\nenvironment: dev\nregion: us-east-1\n")
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "scripts" / "client_vpn.py"),
+            *args,
+            "--manifest",
+            str(manifest),
+        ],
+        check=False,
+        env={**os.environ, "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("command", ["certs", "profile"])
+@pytest.mark.parametrize("name", ["ca", "server"])
+def test_reserved_client_names_are_refused(tmp_path, command, name):
+    # A profile for "ca" would embed the signing key; "server" the server's key.
+    done = _run_script(tmp_path, command, "--client", name)
+    assert done.returncode == 2
+    assert "reserved" in done.stderr
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="openssl not installed")
+def test_profile_refuses_a_certificate_that_is_not_for_clients(tmp_path):
+    # Defence in depth: even a renamed CA or server pair never reaches a profile.
+    assert _run_script(tmp_path, "certs", "--no-import").returncode == 0
+    d = tmp_path / ".agentcore-client-vpn" / "cvpn-dev"
+    for ext in ("crt", "key"):
+        (d / f"laptop.{ext}").write_bytes((d / f"server.{ext}").read_bytes())
+    done = _run_script(tmp_path, "profile", "--client", "laptop")
+    assert done.returncode == 1
+    assert "not a client certificate" in done.stderr
+    assert not (d / "laptop.ovpn").exists()
