@@ -31,6 +31,9 @@ All parameters live under `/{project}/{environment}/` (default:
 | `runtimes/<component>/arn`, `runtimes/<component>/id` | Agent runtimes (`orchestrator`, plus `code-agent` / `research-agent` when A2A is on) |
 | `identity/<vendor>-provider-arn` | 3LO credential providers, only when configured |
 | `use-cases/<name>/...` | Each use case publishes its own outputs here |
+| `networking/vpc-id`, `networking/private-subnet-ids`, `networking/runtime-security-group-id` | The platform VPC, its private subnets and the runtime security group (with `security.networking`) |
+| `networking/client-subnet-ids` | The Clients subnets (with `security.client_subnets`) |
+| `networking/client-vpn/security-group-id` | The Client VPN's security group (with `security.client_vpn`). To admit VPN users to a target, allow this group on 443 **and** add a matching egress rule from it to your target; the group allows nothing else. `endpoint-id` and `client-cidr` sit next to it |
 
 In CDK, resolve at deploy time so your stack synthesizes without the platform
 deployed:
