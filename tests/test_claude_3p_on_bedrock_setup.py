@@ -768,3 +768,138 @@ def test_client_subnets_hold_in_vpc_clients_only_when_enabled():
     assert setup.in_public_subnets(["10.0.4.0/24"]) == []  # not created: unused space
     assert setup.clashes_with_vpc(["10.0.4.0/24"], clients=True) == []
     assert setup.clashes_with_vpc(["10.0.4.0/24"]) == ["10.0.4.0/24"]
+
+
+# ── Test CA and certificate: pure Python, the same on Windows, macOS and Linux ──
+
+
+def test_generated_test_certificate_is_valid_for_the_host(tmp_path, monkeypatch):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+
+    def no_external_program(*a, **k):
+        raise AssertionError("the test CA must not start an external program")
+
+    monkeypatch.setattr(setup.subprocess, "run", no_external_program)
+    files = setup.generate_test_pki("claude.corp.example.com", tmp_path)
+
+    ca = x509.load_pem_x509_certificate(files["ca"].read_bytes())
+    cert = x509.load_pem_x509_certificate(files["cert"].read_bytes())
+    key = serialization.load_pem_private_key(files["key"].read_bytes(), None)
+
+    cert.verify_directly_issued_by(ca)  # signed by the test CA
+    assert ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    assert not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert san.get_values_for_type(x509.DNSName) == ["claude.corp.example.com"]
+    eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    assert list(eku) == [ExtendedKeyUsageOID.SERVER_AUTH]
+    assert (cert.not_valid_after_utc - cert.not_valid_before_utc).days in (90, 91)
+    assert cert.public_key().public_numbers() == key.public_key().public_numbers()
+    # ACM wants an unencrypted PEM private key
+    assert files["key"].read_bytes().startswith(b"-----BEGIN RSA PRIVATE KEY-----")
+
+
+def test_test_certificate_reuses_the_existing_ca(tmp_path):
+    first = setup.generate_test_pki("a.corp.example.com", tmp_path)
+    ca_before = first["ca"].read_bytes()
+    second = setup.generate_test_pki("b.corp.example.com", tmp_path)
+    assert second["ca"].read_bytes() == ca_before  # laptops keep trusting one CA
+    from cryptography import x509
+
+    ca = x509.load_pem_x509_certificate(ca_before)
+    x509.load_pem_x509_certificate(
+        second["cert"].read_bytes()
+    ).verify_directly_issued_by(ca)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_test_ca_private_keys_are_owner_only(tmp_path):
+    setup.generate_test_pki("claude.corp.example.com", tmp_path)
+    for name in ("ca.key", "server.key"):
+        assert (tmp_path / name).stat().st_mode & 0o077 == 0
+
+
+def test_setup_reads_and_writes_text_as_utf8():
+    """Windows opens text files in the ANSI code page unless told otherwise, and
+    platform.yaml and its examples contain non-ASCII comment characters."""
+    import ast
+
+    tree = ast.parse((UC / "setup.py").read_text(encoding="utf-8"))
+    bad = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("read_text", "write_text")
+        and not any(k.arg == "encoding" for k in node.keywords)
+    ]
+    assert not bad, f"read_text/write_text without encoding= at lines {bad}"
+
+
+def test_azure_cli_is_started_by_its_full_path(monkeypatch):
+    """On Windows `az` is az.cmd, which subprocess can't start by the bare name."""
+    started = []
+
+    def fake_run(argv, **k):
+        started.append(argv[0])
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr(setup.shutil, "which", lambda n: r"C:\az\az.cmd")
+    monkeypatch.setattr(setup.subprocess, "run", fake_run)
+    w = setup.Wizard.__new__(setup.Wizard)
+    assert w._az_inspect("t", "c", "r") == []
+    assert started and set(started) == {r"C:\az\az.cmd"}
+
+
+# ── Private key handling for an imported certificate ──
+
+
+def _encrypted_key(password: bytes):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    enc = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(password),
+    )
+    return key, enc
+
+
+def test_encrypted_private_key_is_decrypted_in_memory():
+    from cryptography.hazmat.primitives import serialization
+
+    key, enc = _encrypted_key(b"s3cret")
+    assert b"ENCRYPTED" in enc
+    answers = iter(["wrong", "s3cret"])
+    plain = setup.unlock_private_key(enc, lambda: next(answers))
+    assert b"ENCRYPTED" not in plain
+    loaded = serialization.load_pem_private_key(plain, None)  # no password needed now
+    assert loaded.public_key().public_numbers() == key.public_key().public_numbers()
+
+
+def test_wrong_password_three_times_stops():
+    _, enc = _encrypted_key(b"s3cret")
+    with pytest.raises(SystemExit, match="could not decrypt"):
+        setup.unlock_private_key(enc, lambda: "nope")
+
+
+def test_unencrypted_private_key_is_sent_unchanged(tmp_path):
+    files = setup.generate_test_pki("claude.corp.example.com", tmp_path)
+    data = files["key"].read_bytes()
+
+    def no_prompt():
+        raise AssertionError("no password should be asked for a plain key")
+
+    assert setup.unlock_private_key(data, no_prompt) == data
+    # not a key we can parse: left for ACM to report
+    assert setup.unlock_private_key(b"garbage", no_prompt) == b"garbage"
+
+
+def test_pasted_paths_lose_their_quotes():
+    assert setup.clean_path('"C:\\Users\\me\\key.pem"').name.endswith("key.pem")
+    assert str(setup.clean_path("  '/tmp/key.pem'  ")) == "/tmp/key.pem"
+    assert setup.clean_path('"~/key.pem"').is_absolute()
