@@ -22,7 +22,7 @@ The setup wizard asks for the values these tasks produce:
 |---|---|---|
 | Corporate ranges developers connect from | `172.16.0.0/16` | Network team |
 | Gateway hostname | `claude.corp.example.com` | DNS team |
-| Certificate in ACM | (picked from a list) | PKI or cloud team |
+| Certificate in ACM | (picked from a list, or created by the wizard) | PKI or cloud team |
 | Entra tenant ID and application ID | two GUIDs | Entra administrator |
 | Entra client secret | (typed hidden) | Entra administrator |
 | Allowed email domains | `corp.example.com` | Entra administrator |
@@ -92,15 +92,79 @@ nslookup internal-example-123456789.eu-west-1.elb.amazonaws.com
 
 ## Get a certificate
 
-**Who: PKI or cloud team.** The certificate must be in AWS Certificate
-Manager (ACM), **in the Region you deploy to**, and cover the hostname.
+**Who: PKI or cloud team.** The certificate must be in AWS Certificate Manager
+(ACM), **in the Region you deploy to**, and cover the hostname. A wildcard
+covers one label: `*.corp.example.com` covers `claude.corp.example.com`, not
+`a.b.corp.example.com`.
 
-| Your hostname | Use |
+Pick the row that matches your hostname:
+
+| Your hostname | Certificate | Renewal | Steps |
+|---|---|---|---|
+| In a public domain you own (`corp.example.com`), even if only your internal DNS serves it | **A. Public ACM certificate** | Automatic | [A](#a-public-acm-certificate) |
+| In an internal-only domain (`.internal`, `.corp`) | **B. Certificate from your company PKI**, imported | Manual: re-import before it expires | [B](#b-certificate-from-your-company-pki) |
+| A test, not for customers | **C. Test certificate** | None: 90 days | [C](#c-test-certificate) |
+
+The wizard does A, B and C at its **Certificate** step. The commands below do
+the same by hand. Then put the ARN in `platform.yaml` as `certificate_arn`.
+
+### A. Public ACM certificate
+
+1. Request it: the wizard's **Request a public ACM certificate**, or
+   ```bash
+   aws acm request-certificate --region <region> --domain-name claude.corp.example.com --validation-method DNS
+   ```
+2. In the ACM console, open the certificate and copy its **CNAME name and value**.
+3. Add that CNAME to the domain's **public** DNS. The load balancer itself stays internal.
+4. Wait for **Issued** (usually a few minutes).
+
+A name only your company can resolve, such as `.internal`, never validates and
+stays **Pending validation**. Use B.
+
+### B. Certificate from your company PKI
+
+1. **Ask the PKI team for three PEM files:** the certificate, its private key,
+   and the chain (the intermediate CAs, each one issuing the one before it;
+   without the certificate itself). The key may be password-protected: the
+   wizard asks for the password and sends ACM a decrypted copy. Nothing is
+   written to disk.
+2. **Import them:** the wizard's **Import** option, or
+   ```bash
+   aws acm import-certificate --region <region> --certificate fileb://cert.pem --private-key fileb://key.pem --certificate-chain fileb://chain.pem
+   ```
+3. **Set `certificate_private_ca: true`** in `platform.yaml` (the wizard asks).
+4. **Trust the company CA on laptops** with your MDM. Most already do.
+
+**Renew before it expires.** ACM doesn't renew imported certificates. Import the
+new files over the same ARN, so `platform.yaml` and the deployment stay
+unchanged:
+
+```bash
+aws acm import-certificate --region <region> --certificate-arn <arn> --certificate fileb://cert.pem --private-key fileb://key.pem --certificate-chain fileb://chain.pem
+```
+
+### C. Test certificate
+
+Only for a test. The wizard's **TEST ONLY** option creates a CA (valid 1 year)
+and a certificate (valid 90 days) for the hostname, and imports it. It needs no
+other software, on Windows, macOS or Linux. The files are in
+`~/.claude-3p-test-pki/<hostname>` (Windows: `%USERPROFILE%\.claude-3p-test-pki\<hostname>`).
+
+**Trust `ca.pem` on every test laptop**, or sign-in fails with a certificate error:
+
+| OS | Command (run as administrator) |
 |---|---|
-| In a public domain you own (e.g. `corp.example.com`), even if only your internal DNS serves the name | **A public ACM certificate.** Free, renews itself, trusted by every laptop. The wizard can request it. ACM checks you own the domain with one CNAME in the domain's **public** DNS; the load balancer still stays internal. |
-| In an internal-only domain (e.g. `.internal`, `.corp`) | **A certificate from your company PKI**, imported into ACM. Laptops must already trust your company CA. Re-import it before it expires. |
+| macOS | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem` |
+| Windows (PowerShell) | `certutil -addstore -f Root ca.pem` |
+| Linux (Debian, Ubuntu) | `sudo cp ca.pem /usr/local/share/ca-certificates/claude-3p-test-ca.crt && sudo update-ca-certificates` |
 
-**Done when** the certificate shows **Issued** in ACM.
+### Done when
+
+The certificate is **Issued** and covers the hostname:
+
+```bash
+aws acm describe-certificate --region <region> --certificate-arn <arn> --query 'Certificate.[Status,DomainName]' --output text
+```
 
 ## Register the Entra application
 
@@ -270,6 +334,12 @@ intranet so they can compare. Developers see its first 16 characters:
 
 ```bash
 openssl s_client -connect claude.corp.example.com:443 -servername claude.corp.example.com </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr 'A-F' 'a-f'
+```
+
+On Windows (PowerShell):
+
+```powershell
+$h='claude.corp.example.com'; $t=New-Object Net.Sockets.TcpClient($h,443); $s=New-Object Net.Security.SslStream($t.GetStream(),$false,{$true}); $s.AuthenticateAsClient($h); ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($s.RemoteCertificate.GetRawCertData())) -replace '-','').ToLower()
 ```
 
 ## Test with pilot users

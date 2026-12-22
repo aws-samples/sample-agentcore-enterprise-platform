@@ -301,7 +301,7 @@ use_cases:
 | Key | Default | Meaning |
 |---|---|---|
 | `dns.mode` | `customer` | `customer`: your DNS holds a CNAME to the load balancer. `route53`: the stack writes the record into `dns.private_zone` (`name`, optional `id`). |
-| `certificate_private_ca` | `false` | `true` if the certificate comes from a private CA |
+| `certificate_private_ca` | `false` | `true` if the certificate comes from a private CA, or is the wizard's test certificate. Laptops must trust that CA ([Get a certificate](docs/walkthrough.md#get-a-certificate)) |
 | `oidc.email_claim` | `email` | For users without a mail attribute: `[email, preferred_username]` |
 | `oidc.allowed_roles` | none | App Roles allowed to sign in at all |
 | `teams[].start_model` | first in `models` | Model new sessions start on |
