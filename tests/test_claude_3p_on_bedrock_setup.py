@@ -1547,6 +1547,37 @@ def test_second_app_never_overwrites_the_gateway_secret():
     )
 
 
+def test_reusing_the_gateway_app_lists_the_extra_entra_settings(capsys):
+    w = _agentcore_wizard({"idp": "cognito"})
+    w.ui.confirm = lambda prompt, default=False: "second Entra app" not in prompt
+    w.step_agentcore()
+    flat = " ".join(capsys.readouterr().out.split())
+    for part in (
+        '"requestedAccessTokenVersion": 2',
+        f"api://{_GATEWAY_APP}, scope gateway.invoke",
+        "http://127.0.0.1:53280/callback",
+        "http://localhost:53280/callback",
+        "identifierUris",
+        "One app",
+    ):
+        assert part in flat, part
+
+
+def test_walkthrough_documents_the_one_app_path():
+    text = (UC / "docs" / "walkthrough.md").read_text(encoding="utf-8")
+    section = text.split("## Register the AgentCore Gateway in Entra")[1].split(
+        "\n## "
+    )[0]
+    assert "**One app instead of two.**" in section
+    for part in (
+        "v2 tokens",
+        "`gateway.invoke`",
+        "loopback redirect URIs",
+        "`identifierUris`",
+    ):
+        assert part in section, part
+
+
 
 # ── Test CA and certificate: pure Python, the same on Windows, macOS and Linux ──
 

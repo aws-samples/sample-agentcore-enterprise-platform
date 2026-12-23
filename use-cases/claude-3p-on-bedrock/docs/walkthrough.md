@@ -205,6 +205,14 @@ sign in to the AgentCore Gateway with Entra directly: no Cognito and no OAuth
 proxy. Use a second application, so these settings can't affect the Claude
 apps gateway sign-in above.
 
+**One app instead of two.** If you answer **no** to the wizard's second-app
+question, the platform and the AgentCore Gateway use the app from
+[Register the Entra application](#register-the-entra-application). Skip
+steps 1, 5 and 6 below, and do steps 2, 3, 4 and 7 on that app: v2 tokens, the
+`gateway.invoke` scope, the two loopback redirect URIs, and the gateway URL in
+`identifierUris`. Without them the wizard finishes, but signing in to the
+**agentcore** tools fails.
+
 Before deploying:
 
 1. **Register it.** **App registrations → New registration**, name for

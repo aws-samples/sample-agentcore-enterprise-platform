@@ -1969,6 +1969,15 @@ class Wizard:
             tenant, client = oidc["tenant_id"], oidc["client_id"]
             secret = oidc["client_secret_name"]
             print(f"  Using the gateway app {client} and its secret {secret}.")
+            print(
+                f"  ! That app now also needs the AgentCore Gateway settings, or sign-in to the\n"
+                "    tools fails (walkthrough: Register the AgentCore Gateway in Entra, One app):\n"
+                '    - Manifest: "requestedAccessTokenVersion": 2\n'
+                f"    - Expose an API: Application ID URI api://{client}, scope gateway.invoke\n"
+                "    - Authentication > Mobile and desktop applications:\n"
+                "      http://127.0.0.1:53280/callback and http://localhost:53280/callback\n"
+                "    - after deploying: the AgentCore Gateway URL in identifierUris (manifest)"
+            )
         self.platform_identity = {
             "tenant_id": tenant,
             "client_id": client,
