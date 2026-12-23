@@ -4,6 +4,9 @@ constructs>=10.8.1,<11.0.0
 # control-library catalog parsing (infra_utils/policy_loader.py)
 pyyaml>=6.0.3
 
+# claude-3p-on-bedrock setup wizard: test CA and certificate (same on Windows, macOS, Linux)
+cryptography>=43
+
 # Test/utility script dependencies (scripts/test_*.py, tests/)
 boto3>=1.43.72
 botocore>=1.43.72

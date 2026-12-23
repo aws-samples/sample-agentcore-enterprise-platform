@@ -36,10 +36,11 @@ import json
 import os
 import re
 import shutil
-import subprocess  # nosec B404 - fixed argv lists only (openssl, az)
+import subprocess  # nosec B404 - fixed argv lists only (az)
 import sys
 import time
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -283,6 +284,151 @@ def best_public_zone(hostname: str, zones: list[dict]) -> dict | None:
         and (host == z["Name"] or host.endswith("." + z["Name"]))
     ]
     return max(matches, key=lambda z: len(z["Name"]), default=None)
+
+
+def clean_path(value: str) -> Path:
+    """A path typed or pasted by the user. Windows Explorer's "Copy as path" wraps it
+    in double quotes, and shells add single quotes."""
+    return Path(value.strip().strip("\"'")).expanduser()
+
+
+def unlock_private_key(data: bytes, ask_password, attempts: int = 3) -> bytes:
+    """ACM only accepts an unencrypted PEM private key. A password-protected one
+    (common from company PKI) is decrypted here, in memory, with `ask_password()`;
+    the plain key is never written to disk. Anything else is returned untouched so
+    ACM reports what is wrong with it."""
+    from cryptography.hazmat.primitives import serialization
+
+    try:
+        serialization.load_pem_private_key(data, None)
+        return data
+    except TypeError:  # "Password was not given but private key is encrypted"
+        pass
+    except ValueError:
+        if b"ENCRYPTED" not in data:
+            return data
+    for _ in range(attempts):
+        password = ask_password()
+        try:
+            key = serialization.load_pem_private_key(data, password.encode())
+        except (ValueError, TypeError):
+            print("  Wrong password.")
+            continue
+        return key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    raise SystemExit("stopped: could not decrypt the private key")
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    """Write a file only its owner can read (the mode is not enforced on Windows)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def generate_test_pki(host: str, ca_dir: Path) -> dict[str, Path]:
+    """TEST ONLY: a local CA (reused if ca.key and ca.pem exist) and a 90-day server
+    certificate for `host`. Pure Python (cryptography): the same on Windows, macOS
+    and Linux, with no openssl binary. Returns the paths of ca.pem, server.pem and
+    server.key."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    pem = serialization.Encoding.PEM
+    no_enc = serialization.NoEncryption()
+    raw_key = (
+        serialization.PrivateFormat.TraditionalOpenSSL
+    )  # "BEGIN RSA PRIVATE KEY": what ACM imports
+    now = datetime.now(UTC) - timedelta(minutes=5)  # clock skew
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    ca_key_f, ca_pem_f = ca_dir / "ca.key", ca_dir / "ca.pem"
+
+    if ca_key_f.exists() and ca_pem_f.exists():
+        ca_key = serialization.load_pem_private_key(ca_key_f.read_bytes(), None)
+        ca_cert = x509.load_pem_x509_certificate(ca_pem_f.read_bytes())
+    else:
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, f"{USE_CASE} test CA")]
+        )
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + timedelta(days=365))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), False
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        _write_private(ca_key_f, ca_key.private_bytes(pem, raw_key, no_enc))
+        ca_pem_f.write_bytes(ca_cert.public_bytes(pem))
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)]))
+        .issuer_name(ca_cert.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=90))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            True,
+        )
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    _write_private(ca_dir / "server.key", key.private_bytes(pem, raw_key, no_enc))
+    (ca_dir / "server.pem").write_bytes(cert.public_bytes(pem))
+    return {
+        "ca": ca_pem_f,
+        "cert": ca_dir / "server.pem",
+        "key": ca_dir / "server.key",
+    }
 
 
 def render_block(cfg: dict, indent: int = 2) -> str:
@@ -585,7 +731,7 @@ class Wizard:
         self.manifest = manifest
         self.ui = ui
         self.answers = answers
-        self.text = manifest.read_text()
+        self.text = manifest.read_text(encoding="utf-8")
         self.raw = yaml.safe_load(self.text) or {}
         self.existing = ((self.raw.get("use_cases") or {}).get(USE_CASE)) or {}
         self.aws: Aws | None = None
@@ -1001,25 +1147,34 @@ class Wizard:
 
     def _acm_import(self) -> None:
         def readable(p):
-            return None if Path(p).expanduser().is_file() else "file not found"
+            return None if clean_path(p).is_file() else "file not found"
 
-        cert = Path(self.ui.ask("Certificate PEM file", validate=readable)).expanduser()
-        key = Path(
+        cert = clean_path(self.ui.ask("Certificate PEM file", validate=readable))
+        key = clean_path(
             self.ui.ask(
                 "Private key PEM file (read locally, sent only to ACM)",
                 validate=readable,
             )
-        ).expanduser()
+        )
         chain = self.ui.ask("Chain PEM file (empty if none)", "")
         if not self.ui.confirm(f"Import {cert.name} into ACM in {self.aws.region}?"):
             raise SystemExit("stopped: no certificate")
+        try:
+            private_key = unlock_private_key(
+                key.read_bytes(),
+                lambda: getpass.getpass("  Private key password (hidden): "),
+            )
+        except ImportError:
+            raise SystemExit(
+                "FAIL: the 'cryptography' package is missing. Run: pip install -r requirements.txt"
+            ) from None
         args = {
             "Certificate": cert.read_bytes(),
-            "PrivateKey": key.read_bytes(),
+            "PrivateKey": private_key,
             "Tags": [{"Key": "purpose", "Value": USE_CASE}],
         }
         if chain:
-            args["CertificateChain"] = Path(chain).expanduser().read_bytes()
+            args["CertificateChain"] = clean_path(chain).read_bytes()
         self.cfg["certificate_arn"] = self.aws.client("acm").import_certificate(**args)[
             "CertificateArn"
         ]
@@ -1033,8 +1188,6 @@ class Wizard:
         print(
             "  TEST ONLY. Laptops must trust this CA, and it never renews. Not for customers."
         )
-        if not shutil.which("openssl"):
-            raise SystemExit("FAIL: openssl not found")
         ca_dir = Path(
             self.ui.ask(
                 "Directory for the test CA and keys",
@@ -1045,83 +1198,29 @@ class Wizard:
             f"Create a test CA in {ca_dir} and import a certificate for {host} into ACM?"
         ):
             raise SystemExit("stopped: no certificate")
-        ca_dir.mkdir(parents=True, exist_ok=True)
-        ca_dir.chmod(0o700)
-        old = os.umask(0o077)
         try:
-            run = lambda *a: subprocess.run(
-                list(a), cwd=ca_dir, check=True, capture_output=True
-            )  # nosec B603 - fixed openssl argv, no shell, no user-controlled command
-            if not (ca_dir / "ca.key").exists():
-                run(
-                    "openssl",
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-days",
-                    "365",
-                    "-sha256",
-                    "-subj",
-                    "/CN=claude-3p-on-bedrock test CA",
-                    "-keyout",
-                    "ca.key",
-                    "-out",
-                    "ca.pem",
-                    "-addext",
-                    "basicConstraints=critical,CA:TRUE",
-                    "-addext",
-                    "keyUsage=critical,keyCertSign,cRLSign",
-                )
-            run(
-                "openssl",
-                "req",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-sha256",
-                "-subj",
-                f"/CN={host}",
-                "-keyout",
-                "server.key",
-                "-out",
-                "server.csr",
+            files = generate_test_pki(host, ca_dir)
+        except ImportError:
+            raise SystemExit(
+                "FAIL: the 'cryptography' package is missing. Run: pip install -r requirements.txt"
+            ) from None
+        try:
+            ca_dir.chmod(0o700)
+        except OSError:
+            pass
+        if os.name == "nt":
+            print(
+                f"  (Windows can't restrict file permissions from here: keep {ca_dir} private)"
             )
-            (ca_dir / "server.ext").write_text(
-                f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\n"
-                "keyUsage=critical,digitalSignature,keyEncipherment\n"
-            )
-            run(
-                "openssl",
-                "x509",
-                "-req",
-                "-in",
-                "server.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-days",
-                "90",
-                "-sha256",
-                "-extfile",
-                "server.ext",
-                "-out",
-                "server.pem",
-            )
-        finally:
-            os.umask(old)
         self.cfg["certificate_arn"] = self.aws.client("acm").import_certificate(
-            Certificate=(ca_dir / "server.pem").read_bytes(),
-            PrivateKey=(ca_dir / "server.key").read_bytes(),
-            CertificateChain=(ca_dir / "ca.pem").read_bytes(),
+            Certificate=files["cert"].read_bytes(),
+            PrivateKey=files["key"].read_bytes(),
+            CertificateChain=files["ca"].read_bytes(),
             Tags=[{"Key": "purpose", "Value": f"{USE_CASE}-test"}],
         )["CertificateArn"]
         self.cfg["certificate_private_ca"] = True
         print(
-            f"  imported {self.cfg['certificate_arn']}; CA certificate for laptops: {ca_dir / 'ca.pem'}"
+            f"  imported {self.cfg['certificate_arn']}; CA certificate for laptops: {files['ca']}"
         )
 
     # 3 ─────────────────────────────────────────────────────────────────────
@@ -1180,13 +1279,14 @@ class Wizard:
         self.app_roles = self._az_inspect(tenant, client, redirect)
 
     def _az_inspect(self, tenant: str, client: str, redirect: str) -> list[str]:
-        if not shutil.which("az"):
+        az_exe = shutil.which("az")  # full path: on Windows it is az.cmd
+        if not az_exe:
             print("  (Azure CLI not installed: the checks above are manual)")
             return []
 
         def az(*args):
             r = subprocess.run(  # nosec B603 - fixed argv, read-only az queries
-                ["az", *args, "-o", "json"],
+                [az_exe, *args, "-o", "json"],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -1563,7 +1663,7 @@ class Wizard:
         backup = backup_path(self.manifest)
         shutil.copyfile(self.manifest, backup)
         backup.chmod(0o600)
-        self.manifest.write_text(new)
+        self.manifest.write_text(new, encoding="utf-8")
         self.text, self.raw = new, yaml.safe_load(new) or {}
         print(f"  platform.yaml updated ({what})")
 
@@ -1578,7 +1678,7 @@ class Wizard:
         # and never offered as defaults; add them by hand to replay a run.
         keep = {k: v for k, v in self.answers.items() if k in GENERIC_ANSWER_KEYS}
         ANSWERS_DIR.chmod(0o700)
-        path.write_text(yaml.safe_dump(keep, sort_keys=False))
+        path.write_text(yaml.safe_dump(keep, sort_keys=False), encoding="utf-8")
         path.chmod(0o600)
         print(f"  generic answers saved (no identifiers, no secrets): {path}")
 
@@ -1606,7 +1706,7 @@ def check(manifest: Path) -> int:
         results.append((level, msg))
         print(f"  [{level}] {msg}")
 
-    raw = yaml.safe_load(manifest.read_text()) or {}
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
     block = (raw.get("use_cases") or {}).get(USE_CASE)
     if block is None:
         record_result("FAIL", f"use_cases.{USE_CASE} missing in {manifest}")
@@ -1821,7 +1921,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         return check(manifest)
     answers = (
-        yaml.safe_load(Path(args.answers).expanduser().read_text())
+        yaml.safe_load(Path(args.answers).expanduser().read_text(encoding="utf-8"))
         if args.answers
         else {}
     )

@@ -33,6 +33,17 @@ All notable changes to the accelerator are recorded here.
 
 ### Fixed
 
+- The `claude-3p-on-bedrock` setup wizard runs on Windows. Its TEST ONLY
+  certificate no longer needs the `openssl` binary (the CA and certificate come from
+  the `cryptography` package, now in `requirements.txt`); text files are read and
+  written as UTF-8, because the Windows default code page can't read the non-ASCII
+  characters in `platform.yaml`; the Azure CLI is started by its full path
+  (`az.cmd`); and paths pasted with quotes (Explorer's "Copy as path") are
+  accepted. The import option also decrypts a password-protected private key in
+  memory (ACM only takes an unencrypted one) and asks for the password hidden.
+  The walkthrough's "Get a certificate" now has the steps for a public ACM
+  certificate, a company-PKI certificate and the test certificate, including
+  renewal and how to trust the test CA on macOS, Windows and Linux.
 - `deploy.sh` and `deploy.sh doctor` now require bash 4.4. Bash 4.2 (Amazon
   Linux 2, RHEL 7) passed doctor, then `deploy` stopped with
   `M2M_ROTATION_CONTEXT_ARGS[@]: unbound variable`. Bash before 4.4 treats an
