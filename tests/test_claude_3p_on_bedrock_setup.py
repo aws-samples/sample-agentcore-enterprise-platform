@@ -280,8 +280,8 @@ def test_agentcore_reuses_the_gateway_app_without_a_second_one():
 def test_agentcore_with_a_second_app_asks_its_ids_and_stores_its_secret():
     second = "2c3d4e5f-1111-2222-3333-444455556666"
     w = _agentcore_wizard({"idp": "cognito"})
-    w.answers["platform_client_id"] = second
-    w.step_agentcore()  # --yes: a second app
+    w.answers.update(platform_client_id=second, second_app=True)
+    w.step_agentcore()
     assert w.cfg["agentcore_tools"] == {"client_id": second}
     assert w.platform_identity == {
         "tenant_id": _TENANT,  # defaulted from step 3
@@ -293,7 +293,7 @@ def test_agentcore_with_a_second_app_asks_its_ids_and_stores_its_secret():
 
 def test_second_app_cannot_be_the_gateway_app():
     w = _agentcore_wizard({"idp": "cognito"})
-    w.answers["platform_client_id"] = _GATEWAY_APP
+    w.answers.update(platform_client_id=_GATEWAY_APP, second_app=True)
     with pytest.raises(SystemExit, match="gateway app from step 3"):
         w.step_agentcore()
 
@@ -1539,8 +1539,8 @@ def test_second_app_never_overwrites_the_gateway_secret():
     second = "2c3d4e5f-1111-2222-3333-444455556666"
     w = _agentcore_wizard({"idp": "cognito"})
     w.cfg["oidc"]["client_secret_name"] = "agentcore/entra-platform"
-    w.answers["platform_client_id"] = second
-    w.step_agentcore()  # --yes: a second app
+    w.answers.update(platform_client_id=second, second_app=True)
+    w.step_agentcore()
     assert w.stored == [("agentcore/entra-agentcore-gateway", second)]
     assert (
         w.platform_identity["client_secret_name"] == "agentcore/entra-agentcore-gateway"
@@ -1577,6 +1577,118 @@ def test_walkthrough_documents_the_one_app_path():
     ):
         assert part in section, part
 
+
+# ── Review: --yes keeps a single-app configuration ──
+
+
+def test_yes_rerun_of_a_single_app_configuration_keeps_one_app(capsys):
+    w = _agentcore_wizard(
+        {
+            "idp": "entra_id",
+            "mode": "direct",
+            "tenant_id": _TENANT,
+            "client_id": _GATEWAY_APP,  # the step-3 app: one app for both
+            "client_secret_name": "claude-3p/entra-oidc",
+        },
+        {"agentcore_tools": {"client_id": _GATEWAY_APP}},
+    )  # assume_yes=True, as with --yes
+    w.step_agentcore()
+    assert w.cfg["agentcore_tools"] == {"client_id": _GATEWAY_APP}
+    assert w.platform_identity["client_id"] == _GATEWAY_APP and w.stored == []
+    assert "[no: default]" in capsys.readouterr().out
+
+
+def test_decide_takes_the_answers_file_then_the_default():
+    for yes in (True, False):
+        ui = setup.UI(interactive=False, assume_yes=yes)
+        assert ui.decide("Second app?", False) is False
+        assert ui.decide("Second app?", True) is True
+        assert ui.decide("Second app?", False, True) is True
+        assert ui.decide("Second app?", True, False) is False
+
+
+# ── Review: the identity change is shown before it is written ──
+
+
+def test_identity_changes_lists_each_changed_field():
+    new = {"tenant_id": "T", "client_id": "C", "client_secret_name": "s"}
+    assert setup.identity_changes({"idp": "cognito"}, new) == [
+        "idp: cognito -> entra_id",
+        "mode: (not set) -> direct",
+        "tenant_id: (not set) -> T",
+        "client_id: (not set) -> C",
+        "client_secret_name: (not set) -> s",
+    ]
+    same = {
+        "idp": "entra_id",
+        "tenant_id": "T",
+        "client_id": "C",
+        "client_secret_name": "s",
+    }
+    assert setup.identity_changes(same, new) == []  # mode defaults to direct for Entra
+    assert setup.identity_changes({**same, "client_id": "OLD"}, new) == [
+        "client_id: OLD -> C"
+    ]
+
+
+def _write_wizard(tmp_path, monkeypatch, identity_yaml, answer=True):
+    manifest = tmp_path / "platform.yaml"
+    manifest.write_text(f"project: p\nenvironment: e\n{identity_yaml}")
+    monkeypatch.setattr(setup, "BACKUP_DIR", tmp_path / "bak")
+    monkeypatch.setattr(setup, "ANSWERS_DIR", tmp_path / "answers")
+    (tmp_path / "answers").mkdir()
+    monkeypatch.setattr(setup.gc, "load", lambda cfg: None)
+    w = setup.Wizard.__new__(setup.Wizard)
+    w.manifest, w.text = manifest, manifest.read_text()
+    w.raw, w.existing, w.answers = yaml.safe_load(w.text), {}, {}
+    w.ui = setup.UI(interactive=False, assume_yes=True)
+    asked = []
+    w.ui.confirm = lambda prompt, default=False: asked.append(prompt) or answer
+    w._claude_version = lambda: "2.1.332"
+    w.cfg = {
+        "hostname": "claude.corp.example.com",
+        "oidc": {},
+        "agentcore_tools": {"client_id": _GATEWAY_APP},
+    }
+    w.platform_identity = {
+        "tenant_id": _TENANT,
+        "client_id": _GATEWAY_APP,
+        "client_secret_name": "claude-3p/entra-oidc",
+    }
+    return w, manifest, asked
+
+
+def test_identity_change_is_previewed_and_named_in_the_confirmation(
+    tmp_path, monkeypatch, capsys
+):
+    w, _, asked = _write_wizard(tmp_path, monkeypatch, "identity:\n  idp: cognito\n")
+    w.step_write()
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "The platform's sign-in (identity in platform.yaml) changes too" in flat
+    assert "whole platform" in flat and "idp: cognito -> entra_id" in flat
+    assert any("this block and the identity change" in q for q in asked)
+
+
+def test_declining_leaves_identity_and_the_file_unchanged(tmp_path, monkeypatch):
+    w, manifest, _ = _write_wizard(
+        tmp_path, monkeypatch, "identity:\n  idp: cognito\n", answer=False
+    )
+    before = manifest.read_text()
+    with pytest.raises(SystemExit, match="unchanged"):
+        w.step_write()
+    assert manifest.read_text() == before
+
+
+def test_no_identity_preview_when_nothing_changes(tmp_path, monkeypatch, capsys):
+    same = (
+        "identity:\n  idp: entra_id\n  mode: direct\n"
+        f'  tenant_id: "{_TENANT}"\n  client_id: "{_GATEWAY_APP}"\n'
+        "  client_secret_name: claude-3p/entra-oidc\n"
+    )
+    w, _, asked = _write_wizard(tmp_path, monkeypatch, same)
+    w.step_write()
+    assert "changes too" not in capsys.readouterr().out
+    assert not any("identity change" in q for q in asked)
 
 
 # ── Test CA and certificate: pure Python, the same on Windows, macOS and Linux ──

@@ -687,6 +687,18 @@ class UI:
         )
         return default if not ans else ans in ("y", "yes")
 
+    def decide(self, prompt: str, default: bool, answer: bool | None = None) -> bool:
+        """A yes/no CHOICE (not a confirmation): --yes and --non-interactive take the
+        answers file's value, else the default, instead of answering yes."""
+        if self.interactive and not self.assume_yes and answer is None:
+            return self.confirm(prompt, default)
+        value = default if answer is None else bool(answer)
+        label = self._next()
+        print(
+            f"\n  {label} {prompt} [{'yes' if value else 'no'}: {'answers file' if answer is not None else 'default'}]"
+        )
+        return value
+
     def choose(self, prompt: str, options: list[str], default: int = 1) -> int:
         print()
         for i, o in enumerate(options, 1):
@@ -779,6 +791,26 @@ def intro(title: str, *lines: str) -> None:
     print(f"\n  {paint(title, _LIGHT_BLUE)}")
     for line in lines:
         print(f"  {line}")
+
+
+def identity_changes(current: dict, new: dict) -> list[str]:
+    """`key: old -> new` for each identity field the wizard would change; empty when
+    platform.yaml already has exactly this Entra direct-mode identity."""
+    wanted = {
+        "idp": "entra_id",
+        "mode": "direct",
+        "tenant_id": new["tenant_id"],
+        "client_id": new["client_id"],
+        "client_secret_name": new["client_secret_name"],
+    }
+    have = dict(current)
+    if have.get("idp") == "entra_id":
+        have.setdefault("mode", "direct")  # direct is Entra's default mode
+    return [
+        f"{k}: {have.get(k) or '(not set)'} -> {v}"
+        for k, v in wanted.items()
+        if str(have.get(k) or "") != v
+    ]
 
 
 def second_app_secret_name(current: str | None, gateway_secret: str) -> str:
@@ -1933,9 +1965,10 @@ class Wizard:
             "second app for it ('Register the AgentCore Gateway in Entra'), so its settings",
             "can't affect the gateway sign-in. Without one, the app from step 3 is used.",
         )
-        second = self.ui.confirm(
+        second = self.ui.decide(
             "Do you have (or will you create) a second Entra app for the AgentCore Gateway?",
             bool(current) and current != oidc["client_id"],
+            self.answers.get("second_app"),
         )
         if second:
             guid = re.compile(gc._GUID)
@@ -2052,14 +2085,20 @@ class Wizard:
             print(f"    {line}")
         print(f"\n  The block that will be written to {self.manifest}:\n")
         print(render_block(cfg))
-        if not self.ui.confirm(
-            f"Write this block into {self.manifest} (a backup goes to {BACKUP_DIR})?",
-            True,
-        ):
-            raise SystemExit("stopped: platform.yaml unchanged")
         text = self.text
         ident = getattr(self, "platform_identity", None)
-        if ident and cfg.get("agentcore_tools"):
+        changes = (
+            identity_changes(self.raw.get("identity") or {}, ident)
+            if ident and cfg.get("agentcore_tools")
+            else []
+        )
+        if changes:
+            print(
+                "\n  ! The platform's sign-in (identity in platform.yaml) changes too. It applies\n"
+                "    to the whole platform, not only this use case: after the next deploy, the\n"
+                "    platform's clients must sign in with this Entra app.\n"
+                + "\n".join(f"      {line}" for line in changes)
+            )
             for key, value in (
                 ("idp", "entra_id"),
                 ("mode", "direct"),
@@ -2068,6 +2107,12 @@ class Wizard:
                 ("client_secret_name", ident["client_secret_name"]),
             ):
                 text = put_nested_scalar(text, "identity", key, value)
+        what = "this block and the identity change" if changes else "this block"
+        if not self.ui.confirm(
+            f"Write {what} into {self.manifest} (a backup goes to {BACKUP_DIR})?",
+            True,
+        ):
+            raise SystemExit("stopped: platform.yaml unchanged")
         self._write_if_changed(upsert_use_case_block(text, cfg), "use-case block")
         self._save_answers()
 
