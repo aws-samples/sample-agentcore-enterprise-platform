@@ -2,6 +2,7 @@
 derive model ids and labels, and match certificates. No AWS calls."""
 
 import importlib.util
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -239,38 +240,89 @@ class _NoSSM:
         return C()
 
 
+_TENANT = "9a8b7c6d-1111-2222-3333-444455556666"
+_GATEWAY_APP = "7a7a7a7a-1111-2222-3333-444455556666"
+
+
 def _agentcore_wizard(identity: dict, existing: dict | None = None):
     w = setup.Wizard.__new__(setup.Wizard)
     w.raw = {"project": "p", "environment": "e", "identity": identity}
     w.existing = existing or {}
-    w.cfg = {"teams": [{"name": "engineering"}, {"name": "contractors"}]}
+    w.cfg = {
+        "teams": [{"name": "engineering"}, {"name": "contractors"}],
+        "oidc": {
+            "tenant_id": _TENANT,
+            "client_id": _GATEWAY_APP,
+            "client_secret_name": "claude-3p/entra-oidc",
+        },
+    }
+    w.answers = {}
     w.aws = _NoSSM()
     w.ui = setup.UI(interactive=False, assume_yes=True)
+    w.stored = []
+    w._store_secret = lambda name, client: w.stored.append((name, client))
     return w
 
 
-def test_wizard_agentcore_defaults_to_the_platform_app():
-    app = "2c3d4e5f-1111-2222-3333-444455556666"
-    w = _agentcore_wizard({"idp": "entra_id", "mode": "direct", "client_id": app})
-    w.step_agentcore()
-    assert w.cfg["agentcore_tools"] == {"client_id": app}
-
-
-def test_wizard_agentcore_keeps_existing_teams():
-    app = "2c3d4e5f-1111-2222-3333-444455556666"
-    w = _agentcore_wizard(
-        {"idp": "entra_id", "mode": "direct", "client_id": app},
-        {"agentcore_tools": {"client_id": app, "teams": ["engineering"]}},
-    )
-    w.step_agentcore()
-    assert w.cfg["agentcore_tools"] == {"client_id": app, "teams": ["engineering"]}
-
-
-def test_wizard_agentcore_without_direct_mode_needs_a_client_id():
-    # Cognito platform: no app to default to, so non-interactive stops clearly.
+def test_agentcore_reuses_the_gateway_app_without_a_second_one():
     w = _agentcore_wizard({"idp": "cognito"})
-    with pytest.raises(SystemExit, match="no answer"):
+    w.ui.confirm = lambda prompt, default=False: "second Entra app" not in prompt
+    w.step_agentcore()
+    assert w.cfg["agentcore_tools"] == {"client_id": _GATEWAY_APP}
+    assert w.platform_identity == {
+        "tenant_id": _TENANT,
+        "client_id": _GATEWAY_APP,
+        "client_secret_name": "claude-3p/entra-oidc",
+    }
+    assert w.stored == []  # the gateway app's secret is already stored in step 4
+
+
+def test_agentcore_with_a_second_app_asks_its_ids_and_stores_its_secret():
+    second = "2c3d4e5f-1111-2222-3333-444455556666"
+    w = _agentcore_wizard({"idp": "cognito"})
+    w.answers.update(platform_client_id=second, second_app=True)
+    w.step_agentcore()
+    assert w.cfg["agentcore_tools"] == {"client_id": second}
+    assert w.platform_identity == {
+        "tenant_id": _TENANT,  # defaulted from step 3
+        "client_id": second,
+        "client_secret_name": "agentcore/entra-platform",
+    }
+    assert w.stored == [("agentcore/entra-platform", second)]
+
+
+def test_second_app_cannot_be_the_gateway_app():
+    w = _agentcore_wizard({"idp": "cognito"})
+    w.answers.update(platform_client_id=_GATEWAY_APP, second_app=True)
+    with pytest.raises(SystemExit, match="gateway app from step 3"):
         w.step_agentcore()
+
+
+def test_agentcore_rerun_keeps_the_existing_second_app_and_teams():
+    second = "2c3d4e5f-1111-2222-3333-444455556666"
+    w = _agentcore_wizard(
+        {
+            "idp": "entra_id",
+            "mode": "direct",
+            "tenant_id": _TENANT,
+            "client_id": second,
+            "client_secret_name": "agentcore/entra-platform",
+        },
+        {"agentcore_tools": {"client_id": second, "teams": ["engineering"]}},
+    )
+    w.ui = setup.UI(interactive=False, assume_yes=False)
+    w.ui.confirm = lambda prompt, default=False: default  # Enter on every question
+    w.step_agentcore()
+    assert w.cfg["agentcore_tools"] == {"client_id": second, "teams": ["engineering"]}
+    assert w.platform_identity["client_id"] == second
+
+
+def test_no_tools_means_no_second_app_and_no_identity_change():
+    w = _agentcore_wizard({"idp": "cognito"})
+    w.ui.confirm = lambda prompt, default=False: False
+    w.step_agentcore()
+    assert "agentcore_tools" not in w.cfg
+    assert not hasattr(w, "platform_identity") and w.stored == []
 
 
 # ── re-running the wizard must not lose what it doesn't ask about ────────────
@@ -462,12 +514,35 @@ def test_replace_in_section_touches_only_that_section():
     assert "note: us.m\n" in out  # other sections untouched
 
 
+def _missing_stack(name):
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {
+            "Error": {
+                "Code": "ValidationError",
+                "Message": f"Stack with id {name} does not exist",
+            }
+        },
+        "DescribeStacks",
+    )
+
+
+class _NoStacks:
+    def describe_stacks(self, StackName):
+        raise _missing_stack(StackName)
+
+
 class _FakeAws:
     account = "123456789012"
     identity = "arn:aws:sts::123456789012:assumed-role/x/y"
 
     def __init__(self, region):
         self.region = region
+
+    def client(self, name, region=None):
+        assert name == "cloudformation"
+        return _NoStacks()
 
     def anthropic_profiles(self):
         return ["eu.anthropic.claude-sonnet-4-6"]
@@ -478,6 +553,12 @@ environment: e
 region: eu-west-1
 deployment:
   platform_account: "123456789012"
+identity:
+  idp: entra_id
+  mode: direct
+  tenant_id: "11111111-1111-1111-1111-111111111111"
+  client_id: "22222222-2222-2222-2222-222222222222"
+  client_secret_name: agentcore/entra-platform
 security:
   networking: true
 agents:
@@ -511,9 +592,7 @@ def test_regional_model_swap_refused_leaves_platform_yaml_unchanged(
     tmp_path, monkeypatch
 ):
     w, manifest = _platform_wizard(tmp_path, monkeypatch)
-    answers = iter(
-        [True, False]
-    )  # the account is right; the allow-list swap is declined
+    answers = iter([False])  # the account matches the pin: only the swap is asked
     monkeypatch.setattr(w.ui, "confirm", lambda *a, **k: next(answers, False))
     with pytest.raises(SystemExit, match="same available model"):
         w.step_platform()
@@ -768,6 +847,848 @@ def test_client_subnets_hold_in_vpc_clients_only_when_enabled():
     assert setup.in_public_subnets(["10.0.4.0/24"]) == []  # not created: unused space
     assert setup.clashes_with_vpc(["10.0.4.0/24"], clients=True) == []
     assert setup.clashes_with_vpc(["10.0.4.0/24"]) == ["10.0.4.0/24"]
+
+
+# ── The platform VPC range question (step 0) ──
+
+
+class _CfnStacks:
+    """A fake AWS client whose CloudFormation reports `status` for the networking
+    stack, or no such stack when `status` is None."""
+
+    def __init__(self, status=None):
+        self.status = status
+
+    def client(self, name, region=None):
+        assert name == "cloudformation"
+        status = self.status
+
+        class C:
+            def describe_stacks(self, StackName):
+                assert StackName == "p-e-networking"
+                if status is None:
+                    raise _missing_stack(StackName)
+                return {"Stacks": [{"StackStatus": status}]}
+
+        return C()
+
+
+def _range_wizard(tmp_path, monkeypatch, *, status=None, answers=None):
+    w, _ = _vpc_wizard(tmp_path, monkeypatch, answers=answers)
+    w.aws = _CfnStacks(status)
+    return w
+
+
+def test_vpc_range_default_is_kept_and_nothing_is_written(
+    tmp_path, monkeypatch, capsys
+):
+    w = _range_wizard(tmp_path, monkeypatch)
+    assert w._ask_vpc_range(w.text) == w.text  # Enter = the default: no vpc_cidr key
+    assert "default is 10.0.0.0/16" in capsys.readouterr().out
+
+
+def test_vpc_range_typed_by_the_customer_is_written(tmp_path, monkeypatch):
+    w = _range_wizard(tmp_path, monkeypatch, answers={"vpc_cidr": "10.20.0.0/16"})
+    new = w._ask_vpc_range(w.text)
+    assert yaml.safe_load(new)["security"]["vpc_cidr"] == "10.20.0.0/16"
+    assert yaml.safe_load(new)["security"]["networking"] is True  # rest untouched
+
+
+def test_vpc_range_must_be_private_and_the_right_size(tmp_path, monkeypatch):
+    for i, bad in enumerate(("8.8.0.0/16", "10.0.0.0/8", "10.0.0.0/24")):
+        (tmp_path / str(i)).mkdir()
+        w = _range_wizard(tmp_path / str(i), monkeypatch, answers={"vpc_cidr": bad})
+        with pytest.raises(SystemExit, match="vpc_cidr"):
+            w._ask_vpc_range(w.text)
+
+
+def test_vpc_range_is_not_asked_once_the_networking_stack_exists(
+    tmp_path, monkeypatch, capsys
+):
+    w = _range_wizard(
+        tmp_path,
+        monkeypatch,
+        status="CREATE_COMPLETE",
+        answers={"vpc_cidr": "10.20.0.0/16"},
+    )
+    assert w._ask_vpc_range(w.text) == w.text  # even with an answer: no change
+    out = capsys.readouterr().out
+    assert "already deployed" in out and "replace the VPC" in out
+
+
+def test_vpc_range_is_asked_again_while_the_stack_is_being_deleted(
+    tmp_path, monkeypatch
+):
+    w = _range_wizard(
+        tmp_path,
+        monkeypatch,
+        status="DELETE_IN_PROGRESS",
+        answers={"vpc_cidr": "10.20.0.0/16"},
+    )
+    assert "10.20.0.0/16" in w._ask_vpc_range(w.text)
+
+
+def test_existing_vpc_range_is_the_default_shown(tmp_path, monkeypatch):
+    text = _PINNED.replace("security:\n", "security:\n  vpc_cidr: 10.20.0.0/16\n")
+    w, _ = _vpc_wizard(tmp_path, monkeypatch, text=text)
+    w.aws = _CfnStacks()
+    assert w._ask_vpc_range(w.text) == w.text  # Enter keeps 10.20.0.0/16
+
+
+def test_step_platform_writes_the_vpc_range_the_customer_chose(tmp_path, monkeypatch):
+    w, manifest = _platform_wizard(tmp_path, monkeypatch)
+    w.answers["vpc_cidr"] = "10.20.0.0/16"
+    w.step_platform()
+    assert (
+        yaml.safe_load(manifest.read_text())["security"]["vpc_cidr"] == "10.20.0.0/16"
+    )
+
+
+def test_step_platform_keeps_the_default_range_without_writing_it(
+    tmp_path, monkeypatch
+):
+    w, manifest = _platform_wizard(tmp_path, monkeypatch)
+    w.step_platform()
+    assert "vpc_cidr" not in (yaml.safe_load(manifest.read_text())["security"])
+
+
+# ── Readable output: colors only on a terminal, plain otherwise ──
+
+
+class _Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_no_color_when_output_is_not_a_terminal(capsys):
+    setup.header("0. Platform settings")
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "=== 0. Platform settings" in out
+    assert setup.status_tag("FAIL") == "FAIL"
+
+
+@pytest.mark.parametrize("env", [{"NO_COLOR": "1"}, {"TERM": "dumb"}])
+def test_no_color_when_asked_not_to(monkeypatch, env):
+    monkeypatch.setattr(setup.sys, "stdout", _Tty())
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    assert setup.use_color()
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert not setup.use_color()
+    assert setup.status_tag("PASS") == "PASS"
+
+
+def test_status_tags_and_warnings_are_colored_on_a_terminal(monkeypatch):
+    out = _Tty()
+    monkeypatch.setattr(setup.sys, "stdout", out)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(setup.os, "name", "posix")
+    print(f"[{setup.status_tag('PASS')}] [{setup.status_tag('FAIL')}]", file=None)
+    setup.print("  ! first line\n    second line of the warning")
+    setup.print("  plain line")
+    text = out.getvalue()
+    assert "\x1b[32mPASS" in text and "\x1b[31mFAIL" in text
+    # a warning and its continuation line are yellow, a normal line is not
+    assert "\x1b[33m  ! first line" in text
+    assert "\x1b[33m    second line of the warning" in text
+    assert "\x1b[33m  plain line" not in text and "  plain line" in text
+
+
+def test_warning_text_is_unchanged_without_color(capsys):
+    setup.print("  ! something to read")
+    assert capsys.readouterr().out == "  ! something to read\n"
+
+
+def test_summary_lists_what_the_customer_chose():
+    cfg = {
+        "hostname": "claude.corp.example.com",
+        "dns": {"mode": "route53", "private_zone": {"name": "corp.example.com"}},
+        "certificate_arn": "arn:aws:acm:eu-west-1:1:certificate/x",
+        "certificate_private_ca": True,
+        "client_cidrs": ["172.16.0.0/22"],
+        "oidc": {
+            "tenant_id": "T",
+            "client_id": "C",
+            "allowed_email_domains": ["corp.example.com"],
+        },
+        "models": [{"id": "a"}, {"id": "b"}],
+        "teams": [
+            {"name": "eng", "entra_roles": ["Claude.Eng"], "models": ["a", "b"]},
+            {"name": "ext", "entra_roles": ["Claude.Ext"], "models": ["a"]},
+        ],
+        "default": {"models": ["a"]},
+        "agentcore_tools": {"client_id": "G"},
+    }
+    text = "\n".join(setup.summary_lines(cfg))
+    assert all(line.startswith("- ") for line in setup.summary_lines(cfg))
+    assert text.isascii()  # safe on any Windows console code page
+    for part in (
+        "https://claude.corp.example.com",
+        "Route 53 private zone corp.example.com",
+        "private CA: laptops must trust it",
+        "172.16.0.0/22",
+        "tenant T, app C",
+        "eng (Claude.Eng): 2 models; ext (Claude.Ext): 1 model",
+        "Everyone else:   1 model",  # labels are padded so the values line up
+        "yes (app G)",
+    ):
+        assert part in text, part
+    cfg2 = {"hostname": "h", "dns": {"mode": "customer"}, "oidc": {}}
+    assert "CNAME in your corporate DNS" in "\n".join(setup.summary_lines(cfg2))
+
+
+# ── Numbered questions ──
+
+
+def _typed(monkeypatch, answers):
+    """Replace input(): record each prompt, return the next answer."""
+    prompts, queue = [], iter(answers)
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        return next(queue)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    return prompts
+
+
+def test_questions_are_numbered_in_order(monkeypatch):
+    prompts = _typed(monkeypatch, ["x.example.com", "", "a, b", "2"])
+    ui = setup.UI(interactive=True, assume_yes=False)
+    ui.ask("Hostname")
+    assert ui.confirm("Go on?", True) is True  # "" takes the default
+    ui.ask_list("Domains", ["z"])
+    ui.choose("Pick one", ["first", "second"])
+    assert [p.split(")")[0].strip() for p in prompts] == ["Q1", "Q2", "Q3", "Q4"]
+    assert "Q1) Hostname: " in prompts[0]
+    assert "Go on? [Y/n]" in prompts[1]
+
+
+def test_a_question_keeps_its_number_when_asked_again(monkeypatch):
+    prompts = _typed(monkeypatch, ["bad", "also bad", "good", ""])
+    ui = setup.UI(interactive=True, assume_yes=False)
+    assert ui.ask("Name", None, lambda v: None if v == "good" else "not good") == "good"
+    ui.confirm("Next?")
+    assert [p.split(")")[0].strip() for p in prompts] == ["Q1", "Q1", "Q1", "Q2"]
+
+
+def test_unattended_runs_number_their_answers_too(capsys):
+    ui = setup.UI(interactive=False, assume_yes=True)
+    assert ui.ask("Hostname", "h") == "h"
+    ui.confirm("Write it?", True)
+    ui.confirm("Again?", True)
+    out = capsys.readouterr().out
+    assert "Q2) Write it? [yes: --yes]" in out and "Q3) Again? [yes: --yes]" in out
+
+
+def test_color_codes_in_prompts_are_marked_for_line_editing(monkeypatch):
+    monkeypatch.setattr(setup.os, "name", "posix")
+    assert setup.input_safe("\x1b[1mQ1)\x1b[0m") == "\x01\x1b[1m\x02Q1)\x01\x1b[0m\x02"
+    monkeypatch.setattr(setup.os, "name", "nt")  # no readline: markers would print
+    assert setup.input_safe("\x1b[1mQ1)\x1b[0m") == "\x1b[1mQ1)\x1b[0m"
+    assert setup.input_safe("plain") == "plain"
+
+
+def test_who_am_i_is_short_and_readable():
+    sso = "arn:aws:sts::111122223333:assumed-role/AWSReservedSSO_AWSAdministratorAccess_0123456789abcdef/alice"
+    assert setup.who_am_i(sso) == "AWSAdministratorAccess (alice)"
+    assert setup.who_am_i("arn:aws:sts::1:assumed-role/MyRole/sess") == "MyRole (sess)"
+    assert setup.who_am_i("arn:aws:iam::1:user/team/alice") == "IAM user alice"
+    # an unexpected shape is shown in full rather than guessed at
+    assert setup.who_am_i("arn:aws:iam::1:root") == "arn:aws:iam::1:root"
+
+
+# ── One account question ──
+
+
+def _asked(monkeypatch, w, reply=True):
+    asked = []
+
+    def confirm(prompt, default=False):
+        asked.append(prompt)
+        return reply
+
+    monkeypatch.setattr(w.ui, "confirm", confirm)
+    return asked
+
+
+def test_account_matching_the_pin_asks_nothing(tmp_path, monkeypatch, capsys):
+    w, _ = _platform_wizard(tmp_path, monkeypatch)  # pinned to the fake account
+    asked = _asked(monkeypatch, w)
+    w.step_platform()
+    assert not [q for q in asked if "account" in q]
+    assert "the account platform.yaml is pinned to" in capsys.readouterr().out
+
+
+def test_account_other_than_the_pin_stops_before_any_question(tmp_path, monkeypatch):
+    w, _ = _platform_wizard(tmp_path, monkeypatch)
+    w.raw["deployment"]["platform_account"] = "999999999999"
+    asked = _asked(monkeypatch, w)
+    with pytest.raises(SystemExit, match="pinned to account 999999999999"):
+        w.step_platform()
+    assert asked == []
+
+
+def test_no_pin_asks_one_question_and_pins(tmp_path, monkeypatch):
+    unpinned = _PINNED.replace('  platform_account: "123456789012"\n', "")
+    w, manifest = _platform_wizard(tmp_path, monkeypatch)
+    manifest.write_text(unpinned)
+    w.text, w.raw = unpinned, yaml.safe_load(unpinned)
+    asked = _asked(monkeypatch, w)
+    w.step_platform()
+    assert len([q for q in asked if "account" in q]) == 1
+    assert yaml.safe_load(manifest.read_text())["deployment"]["platform_account"] == (
+        "123456789012"
+    )
+
+
+def test_declining_the_account_stops_without_changes(tmp_path, monkeypatch):
+    unpinned = _PINNED.replace('  platform_account: "123456789012"\n', "")
+    w, manifest = _platform_wizard(tmp_path, monkeypatch)
+    manifest.write_text(unpinned)
+    w.text, w.raw = unpinned, yaml.safe_load(unpinned)
+    _asked(monkeypatch, w, reply=False)
+    with pytest.raises(SystemExit, match="sign in to the target account"):
+        w.step_platform()
+    assert manifest.read_text() == unpinned
+
+
+def test_summary_includes_the_platform_decisions():
+    platform = {"account": "123456789012", "region": "eu-west-1", "vpc": "10.20.0.0/16"}
+    cfg = {"claude_version": "2.1.332", "hostname": "h", "oidc": {}}
+    text = "\n".join(setup.summary_lines(cfg, platform))
+    assert "AWS account:" in text and "123456789012 (eu-west-1)" in text
+    assert "Platform VPC:" in text and "10.20.0.0/16" in text
+    assert "Claude Code:" in text and "2.1.332" in text
+    # without platform facts (no AWS client) the rows are left out, not shown empty
+    assert "AWS account" not in "\n".join(setup.summary_lines(cfg))
+
+
+# ── Networking is required: told, not asked ──
+
+
+def _networking_off_wizard(tmp_path, monkeypatch, text):
+    w, manifest = _platform_wizard(tmp_path, monkeypatch)
+    manifest.write_text(text)
+    w.text, w.raw = text, yaml.safe_load(text)
+    return w, manifest
+
+
+@pytest.mark.parametrize(
+    "security",
+    ["security: {}\n", "", "security:\n  require_guardrails: true\n"],
+    ids=["empty-flow", "no-block", "other-keys"],
+)
+def test_networking_is_enabled_without_asking_and_the_customer_is_told(
+    tmp_path, monkeypatch, capsys, security
+):
+    text = _PINNED.replace("security:\n  networking: true\n", security)
+    w, manifest = _networking_off_wizard(tmp_path, monkeypatch, text)
+    asked = _asked(monkeypatch, w)
+    w.step_platform()
+    saved = yaml.safe_load(manifest.read_text())
+    assert saved["security"]["networking"] is True
+    assert not [q for q in asked if "networking" in q]  # no permission question
+    out = capsys.readouterr().out
+    for part in (
+        "VPC",
+        "NAT gateway",
+        "endpoints",
+        "no inbound access",
+        "agent runtimes",
+    ):
+        assert part in " ".join(out.split())  # the text wraps lines
+    network_text = out.split("Platform network")[1].split("Platform VPC range")[0]
+    assert len(network_text.strip().splitlines()) <= 6  # a short explanation
+    assert "10.0.0.0/16" not in out.split("Platform VPC range")[0]  # range comes next
+
+
+def test_networking_already_on_still_gets_the_explanation(
+    tmp_path, monkeypatch, capsys
+):
+    w, manifest = _platform_wizard(tmp_path, monkeypatch)  # networking is on
+    before = manifest.read_text()
+    w.step_platform()
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "Platform network" in flat and "security.networking is already on" in flat
+    assert "turns on the networking module" not in flat
+    assert (
+        yaml.safe_load(manifest.read_text())["security"]
+        == yaml.safe_load(before)["security"]
+    )  # networking was already on: nothing to change
+
+
+def test_no_explanation_once_the_networking_stack_is_deployed(
+    tmp_path, monkeypatch, capsys
+):
+    w, _ = _platform_wizard(tmp_path, monkeypatch)
+
+    class DeployedAws(_FakeAws):
+        def client(self, name, region=None):
+            return _CfnStacks("CREATE_COMPLETE").client(name)
+
+    monkeypatch.setattr(setup, "Aws", DeployedAws)
+    w.step_platform()
+    out = capsys.readouterr().out
+    assert "Platform network" not in out and "already deployed" in out
+
+
+def test_hostname_and_network_steps_explain_what_goes_wrong(
+    tmp_path, monkeypatch, capsys
+):
+    w, _ = _vpc_wizard(tmp_path, monkeypatch)
+    w.aws = _FakeAws("eu-west-1")
+    w.answers = {
+        "hostname": "claude.corp.example.com",
+        "client_cidrs": ["172.16.0.0/22"],
+    }
+    w.step_hostname()
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "Hostname and DNS" in flat and "resolve only to private addresses" in flat
+    assert "DNS record" in flat and "Route 53 Resolver inbound endpoint" in flat
+    assert "you add one CNAME in your corporate DNS" in flat
+    assert "Corporate networks" in flat and "VPN client pool" in flat
+    assert "Very wide ranges such as 0.0.0.0/0 are refused" in flat
+    assert "wider than /" not in flat  # the exact limit is in the error, not here
+
+
+def test_every_header_ends_with_a_rule_even_for_long_titles(capsys):
+    setup.header(
+        "1. Hostname, DNS and corporate networks (docs/walkthrough.md: Choose the hostname)"
+    )
+    setup.header("2. TLS certificate in ACM (docs/walkthrough.md: Get a certificate)")
+    setup.header("9. Check")
+    lines = [x for x in capsys.readouterr().out.splitlines() if x.startswith("===")]
+    assert len(lines) == 3 and all(x.endswith("===") for x in lines)
+
+
+def test_intro_prints_a_title_and_indented_lines(capsys):
+    setup.intro("Certificate", "first line", "  - a bullet")
+    out = capsys.readouterr().out
+    assert out == "\n  Certificate\n  first line\n    - a bullet\n"
+
+
+# ── A blank line between one question and the next ──
+
+
+def _terminal(monkeypatch, answers):
+    """input() that echoes its prompt and the answer, like a terminal transcript."""
+    queue = iter(answers)
+
+    def fake_input(prompt=""):
+        answer = next(queue)
+        print(f"{prompt}{answer}")
+        return answer
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+
+def test_a_blank_line_separates_the_questions(monkeypatch, capsys):
+    _terminal(monkeypatch, ["claude.corp.example.com", "y", "2", "a, b"])
+    ui = setup.UI(interactive=True, assume_yes=False)
+    ui.ask("Hostname")
+    ui.confirm("Go on?", True)
+    ui.choose("DNS mode", ["customer", "route53"])
+    ui.ask_list("Domains")
+    lines = capsys.readouterr().out.split("\n")
+    questions = [i for i, x in enumerate(lines) if x.strip().startswith("Q")]
+    assert len(questions) == 4
+    for i in questions:
+        # the line above a question is blank, or the options of that menu, which
+        # themselves start after a blank line
+        j = i - 1
+        while lines[j].startswith("    ") and lines[j].strip()[:1].isdigit():
+            j -= 1
+        assert lines[j] == "", lines[max(0, j - 1) : i + 1]
+
+
+def test_an_invalid_answer_is_asked_again_without_a_new_blank_line(monkeypatch, capsys):
+    _terminal(monkeypatch, ["bad", "good"])
+    ui = setup.UI(interactive=True, assume_yes=False)
+    ui.ask("Name", None, lambda v: None if v == "good" else "not good")
+    lines = capsys.readouterr().out.split("\n")[
+        :-1
+    ]  # drop the text after the last newline
+    assert (
+        lines[0] == "" and lines.count("") == 1
+    )  # one blank line, before the question
+    assert len([x for x in lines if "Q1)" in x]) == 2  # asked twice, same number
+
+
+def test_unattended_runs_stay_free_of_blank_lines_for_silent_answers(capsys):
+    ui = setup.UI(interactive=False, assume_yes=False)
+    ui.ask("Hostname", "h")
+    assert capsys.readouterr().out == ""
+
+
+def test_question_texts_start_without_indentation():
+    """Questions get a `Q12)` label, so an indented text reads as `Q12)     models`."""
+    import ast
+
+    tree = ast.parse((UC / "setup.py").read_text(encoding="utf-8"))
+    bad = [
+        (node.lineno, node.args[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("ask", "ask_list", "confirm", "choose", "ask_models")
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+        and node.args[0].value != node.args[0].value.lstrip()
+    ]
+    assert not bad, bad
+
+
+# ── Step 0: the identity provider menu only ──
+
+
+def test_step_0_shows_the_provider_menu_and_asks_no_ids(tmp_path, monkeypatch, capsys):
+    cognito = _PINNED.replace(
+        """identity:
+  idp: entra_id
+  mode: direct
+  tenant_id: "11111111-1111-1111-1111-111111111111"
+  client_id: "22222222-2222-2222-2222-222222222222"
+  client_secret_name: agentcore/entra-platform
+""",
+        "identity:\n  idp: cognito\n",
+    )
+    w, manifest = _networking_off_wizard(tmp_path, monkeypatch, cognito)
+    w.step_platform()
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "Microsoft Entra ID is the only one this use case supports today" in flat
+    assert "entra_id: Microsoft Entra ID (the only one supported today)" in flat
+    assert "tenant" not in flat.lower().split("platform network")[0]
+    assert yaml.safe_load(manifest.read_text())["identity"] == {"idp": "cognito"}
+
+
+def test_step_0_with_entra_already_set_prints_one_line(tmp_path, monkeypatch, capsys):
+    w, _ = _platform_wizard(tmp_path, monkeypatch)
+    w.step_platform()
+    out = capsys.readouterr().out
+    assert "Platform sign-in: Microsoft Entra ID" in out
+    assert "Identity provider" not in out
+
+
+# ── Step 8: the platform identity is written with the use-case block ──
+
+
+@pytest.mark.parametrize("tools", [True, False], ids=["with-tools", "without-tools"])
+def test_identity_is_written_only_with_the_agentcore_tools(
+    tmp_path, monkeypatch, tools
+):
+    manifest = tmp_path / "platform.yaml"
+    manifest.write_text("project: p\nenvironment: e\nidentity:\n  idp: cognito\n")
+    monkeypatch.setattr(setup, "BACKUP_DIR", tmp_path / "bak")
+    monkeypatch.setattr(setup, "ANSWERS_DIR", tmp_path / "answers")
+    (tmp_path / "answers").mkdir()
+    monkeypatch.setattr(
+        setup.gc, "load", lambda cfg: None
+    )  # block validation: elsewhere
+    w = setup.Wizard.__new__(setup.Wizard)
+    w.manifest, w.text = manifest, manifest.read_text()
+    w.raw, w.existing, w.answers = yaml.safe_load(w.text), {}, {}
+    w.ui = setup.UI(interactive=False, assume_yes=True)
+    w._claude_version = lambda: "2.1.332"
+    w.cfg = {"hostname": "claude.corp.example.com", "oidc": {}}
+    if tools:
+        w.cfg["agentcore_tools"] = {"client_id": _GATEWAY_APP}
+    w.platform_identity = {
+        "tenant_id": _TENANT,
+        "client_id": _GATEWAY_APP,
+        "client_secret_name": "claude-3p/entra-oidc",
+    }
+    w.step_write()
+    saved = yaml.safe_load(manifest.read_text())
+    if tools:
+        assert saved["identity"] == {
+            "idp": "entra_id",
+            "mode": "direct",
+            "tenant_id": _TENANT,
+            "client_id": _GATEWAY_APP,
+            "client_secret_name": "claude-3p/entra-oidc",
+        }
+    else:
+        assert saved["identity"] == {"idp": "cognito"}
+    assert "claude-3p-on-bedrock" in saved["use_cases"]
+
+
+def test_header_dark_blue_titles_light_blue_numbers_lilac(monkeypatch):
+    out = _Tty()
+    monkeypatch.setattr(setup.sys, "stdout", out)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(setup.os, "name", "posix")
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda p="": prompts.append(p) or "x")
+    setup.header("1. Hostname")
+    setup.intro("Hostname and DNS", "text")
+    setup.UI(interactive=True, assume_yes=False).ask("Gateway hostname")
+    text = out.getvalue()
+    assert "\x1b[34m=== 1. Hostname" in text  # step header: dark blue
+    assert "\x1b[96mHostname and DNS" in text  # section title: light blue
+    assert "\x1b[1m" not in text  # colors, no bold
+    plain = prompts[0].replace("\x01", "").replace("\x02", "")  # line-editing markers
+    assert "\x1b[38;5;141mQ1)\x1b[0m Gateway hostname" in plain  # lilac, not bold
+    assert prompts[0].endswith("Gateway hostname: ")
+    assert "\x1b[1m" not in plain and "\x1b[38;5;141m" not in plain.split("Q1)")[1]
+
+
+# ── Review: fail closed when the networking stack can't be inspected ──
+
+
+class _CfnError:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def client(self, name, region=None):
+        exc = self.exc
+
+        class C:
+            def describe_stacks(self, StackName):
+                raise exc
+
+        return C()
+
+
+def _client_error(code):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": "nope"}}, "DescribeStacks")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _client_error("AccessDenied"),
+        _client_error("ExpiredToken"),
+        _client_error("Throttling"),
+        ConnectionError("no route to host"),
+    ],
+    ids=["access-denied", "expired", "throttled", "no-connection"],
+)
+def test_vpc_range_is_kept_when_the_stack_cannot_be_inspected(
+    tmp_path, monkeypatch, capsys, exc
+):
+    w = _range_wizard(tmp_path, monkeypatch, answers={"vpc_cidr": "10.20.0.0/16"})
+    w.aws = _CfnError(exc)
+    assert w._ask_vpc_range(w.text) == w.text  # even with an answer: no change
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "Couldn't check whether the networking stack is deployed" in flat
+    assert "stays 10.0.0.0/16" in flat
+
+
+def test_only_does_not_exist_counts_as_absent(tmp_path, monkeypatch):
+    w = _range_wizard(tmp_path, monkeypatch)
+    w.aws = _CfnError(_missing_stack("p-e-networking"))
+    assert w._networking_stack_state() == "absent"
+    other = _client_error("ValidationError")  # a ValidationError about something else
+    w.aws = _CfnError(other)
+    assert w._networking_stack_state() == "unknown"
+
+
+@pytest.mark.parametrize(
+    "status,state",
+    [
+        ("CREATE_COMPLETE", "deployed"),
+        ("UPDATE_ROLLBACK_COMPLETE", "deployed"),
+        ("DELETE_FAILED", "deployed"),  # the VPC is still there
+        ("DELETE_IN_PROGRESS", "absent"),
+    ],
+)
+def test_stack_status_maps_to_a_state(tmp_path, monkeypatch, status, state):
+    w = _range_wizard(tmp_path, monkeypatch, status=status)
+    assert w._networking_stack_state() == state
+
+
+# ── Review: the second app's secret name is never the gateway app's ──
+
+
+@pytest.mark.parametrize(
+    "current,gateway,expected",
+    [
+        (None, "claude-3p/entra-oidc", "agentcore/entra-platform"),
+        (
+            "agentcore/entra-platform",
+            "claude-3p/entra-oidc",
+            "agentcore/entra-platform",
+        ),
+        # the gateway app already uses the usual name: pick another one
+        (None, "agentcore/entra-platform", "agentcore/entra-agentcore-gateway"),
+        (
+            "agentcore/entra-platform",
+            "agentcore/entra-platform",
+            "agentcore/entra-agentcore-gateway",
+        ),
+        # a single-app run before: identity shares the gateway's secret
+        ("claude-3p/entra-oidc", "claude-3p/entra-oidc", "agentcore/entra-platform"),
+        ("custom/name", "claude-3p/entra-oidc", "custom/name"),
+    ],
+)
+def test_second_app_secret_name_differs_from_the_gateway_app(
+    current, gateway, expected
+):
+    name = setup.second_app_secret_name(current, gateway)
+    assert name == expected and name != gateway
+
+
+def test_second_app_never_overwrites_the_gateway_secret():
+    second = "2c3d4e5f-1111-2222-3333-444455556666"
+    w = _agentcore_wizard({"idp": "cognito"})
+    w.cfg["oidc"]["client_secret_name"] = "agentcore/entra-platform"
+    w.answers.update(platform_client_id=second, second_app=True)
+    w.step_agentcore()
+    assert w.stored == [("agentcore/entra-agentcore-gateway", second)]
+    assert (
+        w.platform_identity["client_secret_name"] == "agentcore/entra-agentcore-gateway"
+    )
+
+
+def test_reusing_the_gateway_app_lists_the_extra_entra_settings(capsys):
+    w = _agentcore_wizard({"idp": "cognito"})
+    w.ui.confirm = lambda prompt, default=False: "second Entra app" not in prompt
+    w.step_agentcore()
+    flat = " ".join(capsys.readouterr().out.split())
+    for part in (
+        '"requestedAccessTokenVersion": 2',
+        f"api://{_GATEWAY_APP}, scope gateway.invoke",
+        "http://127.0.0.1:53280/callback",
+        "http://localhost:53280/callback",
+        "identifierUris",
+        "One app",
+    ):
+        assert part in flat, part
+
+
+def test_walkthrough_documents_the_one_app_path():
+    text = (UC / "docs" / "walkthrough.md").read_text(encoding="utf-8")
+    section = text.split("## Register the AgentCore Gateway in Entra")[1].split(
+        "\n## "
+    )[0]
+    assert "**One app instead of two.**" in section
+    for part in (
+        "v2 tokens",
+        "`gateway.invoke`",
+        "loopback redirect URIs",
+        "`identifierUris`",
+    ):
+        assert part in section, part
+
+
+# ── Review: --yes keeps a single-app configuration ──
+
+
+def test_yes_rerun_of_a_single_app_configuration_keeps_one_app(capsys):
+    w = _agentcore_wizard(
+        {
+            "idp": "entra_id",
+            "mode": "direct",
+            "tenant_id": _TENANT,
+            "client_id": _GATEWAY_APP,  # the step-3 app: one app for both
+            "client_secret_name": "claude-3p/entra-oidc",
+        },
+        {"agentcore_tools": {"client_id": _GATEWAY_APP}},
+    )  # assume_yes=True, as with --yes
+    w.step_agentcore()
+    assert w.cfg["agentcore_tools"] == {"client_id": _GATEWAY_APP}
+    assert w.platform_identity["client_id"] == _GATEWAY_APP and w.stored == []
+    assert "[no: default]" in capsys.readouterr().out
+
+
+def test_decide_takes_the_answers_file_then_the_default():
+    for yes in (True, False):
+        ui = setup.UI(interactive=False, assume_yes=yes)
+        assert ui.decide("Second app?", False) is False
+        assert ui.decide("Second app?", True) is True
+        assert ui.decide("Second app?", False, True) is True
+        assert ui.decide("Second app?", True, False) is False
+
+
+# ── Review: the identity change is shown before it is written ──
+
+
+def test_identity_changes_lists_each_changed_field():
+    new = {"tenant_id": "T", "client_id": "C", "client_secret_name": "s"}
+    assert setup.identity_changes({"idp": "cognito"}, new) == [
+        "idp: cognito -> entra_id",
+        "mode: (not set) -> direct",
+        "tenant_id: (not set) -> T",
+        "client_id: (not set) -> C",
+        "client_secret_name: (not set) -> s",
+    ]
+    same = {
+        "idp": "entra_id",
+        "tenant_id": "T",
+        "client_id": "C",
+        "client_secret_name": "s",
+    }
+    assert setup.identity_changes(same, new) == []  # mode defaults to direct for Entra
+    assert setup.identity_changes({**same, "client_id": "OLD"}, new) == [
+        "client_id: OLD -> C"
+    ]
+
+
+def _write_wizard(tmp_path, monkeypatch, identity_yaml, answer=True):
+    manifest = tmp_path / "platform.yaml"
+    manifest.write_text(f"project: p\nenvironment: e\n{identity_yaml}")
+    monkeypatch.setattr(setup, "BACKUP_DIR", tmp_path / "bak")
+    monkeypatch.setattr(setup, "ANSWERS_DIR", tmp_path / "answers")
+    (tmp_path / "answers").mkdir()
+    monkeypatch.setattr(setup.gc, "load", lambda cfg: None)
+    w = setup.Wizard.__new__(setup.Wizard)
+    w.manifest, w.text = manifest, manifest.read_text()
+    w.raw, w.existing, w.answers = yaml.safe_load(w.text), {}, {}
+    w.ui = setup.UI(interactive=False, assume_yes=True)
+    asked = []
+    w.ui.confirm = lambda prompt, default=False: asked.append(prompt) or answer
+    w._claude_version = lambda: "2.1.332"
+    w.cfg = {
+        "hostname": "claude.corp.example.com",
+        "oidc": {},
+        "agentcore_tools": {"client_id": _GATEWAY_APP},
+    }
+    w.platform_identity = {
+        "tenant_id": _TENANT,
+        "client_id": _GATEWAY_APP,
+        "client_secret_name": "claude-3p/entra-oidc",
+    }
+    return w, manifest, asked
+
+
+def test_identity_change_is_previewed_and_named_in_the_confirmation(
+    tmp_path, monkeypatch, capsys
+):
+    w, _, asked = _write_wizard(tmp_path, monkeypatch, "identity:\n  idp: cognito\n")
+    w.step_write()
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "The platform's sign-in (identity in platform.yaml) changes too" in flat
+    assert "whole platform" in flat and "idp: cognito -> entra_id" in flat
+    assert any("this block and the identity change" in q for q in asked)
+
+
+def test_declining_leaves_identity_and_the_file_unchanged(tmp_path, monkeypatch):
+    w, manifest, _ = _write_wizard(
+        tmp_path, monkeypatch, "identity:\n  idp: cognito\n", answer=False
+    )
+    before = manifest.read_text()
+    with pytest.raises(SystemExit, match="unchanged"):
+        w.step_write()
+    assert manifest.read_text() == before
+
+
+def test_no_identity_preview_when_nothing_changes(tmp_path, monkeypatch, capsys):
+    same = (
+        "identity:\n  idp: entra_id\n  mode: direct\n"
+        f'  tenant_id: "{_TENANT}"\n  client_id: "{_GATEWAY_APP}"\n'
+        "  client_secret_name: claude-3p/entra-oidc\n"
+    )
+    w, _, asked = _write_wizard(tmp_path, monkeypatch, same)
+    w.step_write()
+    assert "changes too" not in capsys.readouterr().out
+    assert not any("identity change" in q for q in asked)
 
 
 # ── Test CA and certificate: pure Python, the same on Windows, macOS and Linux ──

@@ -205,6 +205,14 @@ sign in to the AgentCore Gateway with Entra directly: no Cognito and no OAuth
 proxy. Use a second application, so these settings can't affect the Claude
 apps gateway sign-in above.
 
+**One app instead of two.** If you answer **no** to the wizard's second-app
+question, the platform and the AgentCore Gateway use the app from
+[Register the Entra application](#register-the-entra-application). Skip
+steps 1, 5 and 6 below, and do steps 2, 3, 4 and 7 on that app: v2 tokens, the
+`gateway.invoke` scope, the two loopback redirect URIs, and the gateway URL in
+`identifierUris`. Without them the wizard finishes, but signing in to the
+**agentcore** tools fails.
+
 Before deploying:
 
 1. **Register it.** **App registrations → New registration**, name for
@@ -223,8 +231,12 @@ Before deploying:
 5. **Create a client secret.** **Certificates & secrets → New client secret.**
    The platform's own agents use it for machine tokens. Pass the value on
    securely, as for the first application.
-6. **Switch the platform to Entra.** In `platform.yaml`, the platform signs in
-   with this app (identity [direct mode](../../../docs/ENTERPRISE_IDP.md#direct-mode-entra-id-issues-the-tokens)):
+6. **Switch the platform to Entra.** The setup wizard does this when you turn
+   on the AgentCore tools: it asks whether you have this second app, takes its
+   IDs and stores the secret from step 5. Without a second app, it uses the
+   gateway app from [Register the Entra application](#register-the-entra-application).
+   By hand, the platform signs in with this app in `platform.yaml`
+   (identity [direct mode](../../../docs/ENTERPRISE_IDP.md#direct-mode-entra-id-issues-the-tokens)):
    ```yaml
    identity:
      idp: entra_id
