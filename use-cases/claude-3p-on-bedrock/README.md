@@ -123,6 +123,14 @@ You need from them: the hostname, the certificate in ACM, the Entra tenant
 ID, application ID and client secret, the App Role names, and the corporate
 network ranges.
 
+**Choose the platform network range before the first deploy.** The wizard asks
+for it, with `10.0.0.0/16` as the default: press Enter to keep it, or type
+another private `/16` to `/20` if your corporate network uses that one. By hand,
+set `security.vpc_cidr` in `platform.yaml`. Changing it after the first deploy
+replaces the VPC and everything in it, so the wizard doesn't ask once the
+networking stack exists. The wizard and the synth stop if your corporate ranges
+overlap the range.
+
 ### 2. Configure with the wizard
 
 From the repository root, signed in to the AWS account you deploy to:
@@ -204,17 +212,9 @@ see **[Change models, teams and settings](docs/changes.md)**. Most changes are a
 
 ## Known limitations
 
-- **Pick the platform network before the first deploy.** The platform VPC is
-  `10.0.0.0/16` unless you set `security.vpc_cidr` in `platform.yaml` (a private
-  `/16` to `/20`). Your corporate ranges must not overlap it: the wizard and the
-  synth stop and tell you. Changing the range after the first deploy replaces the
-  VPC and everything in it, so decide it up front. A client inside the VPC, such as
-  a test desktop, is allowed in the Clients subnets (`security.client_subnets: true`)
-  or a public subnet: list that subnet in `client_cidrs`. See
-  [Connect the corporate network](docs/walkthrough.md#connect-the-corporate-network).
 - **IPv4 only, and not too wide.** `client_cidrs` accepts IPv4 ranges only,
   because sign-in breaks behind an internal dual-stack load balancer, and
-  refuses ranges wider than `/8` such as `0.0.0.0/0`, which would admit every
+  refuses ranges from `/0` to `/7` such as `0.0.0.0/0`, which would admit every
   network routed into the VPC.
 - **Access ends within one session.** A person you remove in Entra keeps
   access until their session expires: `session_ttl_hours`, 1 hour by default.

@@ -36,8 +36,8 @@ gateway:
 
 security:
   networking: true                    # required: the gateway runs in the platform's private network
-  # vpc_cidr: 10.0.0.0/16             # the VPC's range (a private /16 to /20); must not overlap client_cidrs below.
-  #                                   # Choose before the first deploy: changing it later replaces the VPC.
+  vpc_cidr: 10.0.0.0/16               # CHANGE if your corporate network uses it: a private /16 to /20, not overlapping client_cidrs below.
+                                      # Choose before the first deploy: changing it later replaces the VPC.
 
 observability:
   transaction_search: true

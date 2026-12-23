@@ -223,8 +223,12 @@ Before deploying:
 5. **Create a client secret.** **Certificates & secrets → New client secret.**
    The platform's own agents use it for machine tokens. Pass the value on
    securely, as for the first application.
-6. **Switch the platform to Entra.** In `platform.yaml`, the platform signs in
-   with this app (identity [direct mode](../../../docs/ENTERPRISE_IDP.md#direct-mode-entra-id-issues-the-tokens)):
+6. **Switch the platform to Entra.** The setup wizard does this when you turn
+   on the AgentCore tools: it asks whether you have this second app, takes its
+   IDs and stores the secret from step 5. Without a second app, it uses the
+   gateway app from [Register the Entra application](#register-the-entra-application).
+   By hand, the platform signs in with this app in `platform.yaml`
+   (identity [direct mode](../../../docs/ENTERPRISE_IDP.md#direct-mode-entra-id-issues-the-tokens)):
    ```yaml
    identity:
      idp: entra_id
