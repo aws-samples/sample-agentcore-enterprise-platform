@@ -781,6 +781,19 @@ def intro(title: str, *lines: str) -> None:
         print(f"  {line}")
 
 
+def second_app_secret_name(current: str | None, gateway_secret: str) -> str:
+    """The Secrets Manager name for the second Entra app's secret. Never the gateway
+    app's name: storing the second app's value there would break the gateway sign-in."""
+    for name in (
+        current,
+        "agentcore/entra-platform",
+        "agentcore/entra-agentcore-gateway",
+    ):
+        if name and name != gateway_secret:
+            return name
+    raise AssertionError("unreachable: two distinct fallbacks")
+
+
 def who_am_i(arn: str) -> str:
     """A short name for the caller: `AWSAdministratorAccess (alice)` for a role session,
     including the IAM Identity Center ones, which have a long generated name. Anything
@@ -974,8 +987,8 @@ class Wizard:
             )
         new = self._ask_identity(new)
         networking_on = bool((self.raw.get("security") or {}).get("networking"))
-        deployed = self._networking_stack_deployed()
-        if not deployed:
+        state = self._networking_stack_state()
+        if state != "deployed":
             lead = (
                 "needs the networking module (security.networking is already on)."
                 if networking_on
@@ -992,7 +1005,7 @@ class Wizard:
             new = put_nested_scalar(
                 new, "security", "networking", "true", "VPC the use case runs in"
             )
-        new = self._ask_vpc_range(new, deployed)
+        new = self._ask_vpc_range(new, state)
         profiles = self.aws.anthropic_profiles()
         model = (self.raw.get("agents") or {}).get(
             "model_id"
@@ -1066,9 +1079,13 @@ class Wizard:
         )
         return new
 
-    def _networking_stack_deployed(self) -> bool:
-        """True when <project>-<env>-networking exists (not being deleted). Any error,
-        such as no stack or no permission to describe it, counts as not deployed."""
+    def _networking_stack_state(self) -> str:
+        """ "absent", "deployed" or "unknown" for <project>-<env>-networking.
+
+        Only CloudFormation's own "does not exist" answer (or a stack being deleted)
+        means absent. Any other error, such as AccessDenied, expired credentials,
+        throttling or no connection, is "unknown": the caller must then keep the
+        current VPC range, since a new one would replace a deployed VPC."""
         name = (
             f"{self.raw.get('project', 'agentcore-workshop')}-"
             f"{self.raw.get('environment', 'dev')}-networking"
@@ -1076,21 +1093,40 @@ class Wizard:
         try:
             stacks = self.aws.client("cloudformation").describe_stacks(StackName=name)
             status = stacks["Stacks"][0]["StackStatus"]
-        except Exception:  # noqa: BLE001 - "does not exist" and access errors alike
-            return False
-        return not status.startswith("DELETE")
+        except Exception as e:  # noqa: BLE001 - classified below, never treated as absent by default
+            err = (getattr(e, "response", None) or {}).get("Error") or {}
+            if err.get("Code") == "ValidationError" and "does not exist" in str(
+                err.get("Message", "")
+            ):
+                return "absent"
+            self._stack_check_error = err.get("Code") or e.__class__.__name__
+            return "unknown"
+        # DELETE_FAILED keeps the stack and its VPC: still deployed.
+        return (
+            "absent"
+            if status in ("DELETE_IN_PROGRESS", "DELETE_COMPLETE")
+            else "deployed"
+        )
 
-    def _ask_vpc_range(self, new: str, deployed: bool | None = None) -> str:
+    def _ask_vpc_range(self, new: str, state: str | None = None) -> str:
         """Ask for the platform VPC range (security.vpc_cidr), the default in brackets.
-        Not asked once the networking stack is deployed: a new range would replace
-        the VPC and everything in it."""
+        Asked only when the networking stack is known to be absent: a new range would
+        replace a deployed VPC and everything in it."""
         current = platform_vpc(self.raw)
-        if deployed is None:
-            deployed = self._networking_stack_deployed()
-        if deployed:
+        if state is None:
+            state = self._networking_stack_state()
+        if state == "deployed":
             print(
                 f"\n  The networking stack is already deployed, so its VPC range stays {current}.\n"
                 "  Changing security.vpc_cidr now would replace the VPC and everything in it."
+            )
+            return new
+        if state == "unknown":
+            print(
+                f"\n  ! Couldn't check whether the networking stack is deployed "
+                f"({getattr(self, '_stack_check_error', 'error')}),\n"
+                f"    so the VPC range stays {current}. If this is the first deploy, set\n"
+                "    security.vpc_cidr in platform.yaml by hand, or fix the access and run again."
             )
             return new
         intro(
@@ -1925,9 +1961,9 @@ class Wizard:
                 or prev.get("client_id"),
                 second_app_ok,
             )
-            secret = ident.get("client_secret_name") or "agentcore/entra-platform"
-            if secret == oidc["client_secret_name"]:
-                secret = "agentcore/entra-platform"
+            secret = second_app_secret_name(
+                ident.get("client_secret_name"), oidc["client_secret_name"]
+            )
             self._store_secret(secret, client)
         else:
             tenant, client = oidc["tenant_id"], oidc["client_id"]

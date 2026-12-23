@@ -514,12 +514,35 @@ def test_replace_in_section_touches_only_that_section():
     assert "note: us.m\n" in out  # other sections untouched
 
 
+def _missing_stack(name):
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {
+            "Error": {
+                "Code": "ValidationError",
+                "Message": f"Stack with id {name} does not exist",
+            }
+        },
+        "DescribeStacks",
+    )
+
+
+class _NoStacks:
+    def describe_stacks(self, StackName):
+        raise _missing_stack(StackName)
+
+
 class _FakeAws:
     account = "123456789012"
     identity = "arn:aws:sts::123456789012:assumed-role/x/y"
 
     def __init__(self, region):
         self.region = region
+
+    def client(self, name, region=None):
+        assert name == "cloudformation"
+        return _NoStacks()
 
     def anthropic_profiles(self):
         return ["eu.anthropic.claude-sonnet-4-6"]
@@ -844,7 +867,7 @@ class _CfnStacks:
             def describe_stacks(self, StackName):
                 assert StackName == "p-e-networking"
                 if status is None:
-                    raise RuntimeError("Stack does not exist")
+                    raise _missing_stack(StackName)
                 return {"Stacks": [{"StackStatus": status}]}
 
         return C()
@@ -1412,6 +1435,116 @@ def test_header_dark_blue_titles_light_blue_numbers_lilac(monkeypatch):
     assert "\x1b[38;5;141mQ1)\x1b[0m Gateway hostname" in plain  # lilac, not bold
     assert prompts[0].endswith("Gateway hostname: ")
     assert "\x1b[1m" not in plain and "\x1b[38;5;141m" not in plain.split("Q1)")[1]
+
+
+# ── Review: fail closed when the networking stack can't be inspected ──
+
+
+class _CfnError:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def client(self, name, region=None):
+        exc = self.exc
+
+        class C:
+            def describe_stacks(self, StackName):
+                raise exc
+
+        return C()
+
+
+def _client_error(code):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": "nope"}}, "DescribeStacks")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _client_error("AccessDenied"),
+        _client_error("ExpiredToken"),
+        _client_error("Throttling"),
+        ConnectionError("no route to host"),
+    ],
+    ids=["access-denied", "expired", "throttled", "no-connection"],
+)
+def test_vpc_range_is_kept_when_the_stack_cannot_be_inspected(
+    tmp_path, monkeypatch, capsys, exc
+):
+    w = _range_wizard(tmp_path, monkeypatch, answers={"vpc_cidr": "10.20.0.0/16"})
+    w.aws = _CfnError(exc)
+    assert w._ask_vpc_range(w.text) == w.text  # even with an answer: no change
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "Couldn't check whether the networking stack is deployed" in flat
+    assert "stays 10.0.0.0/16" in flat
+
+
+def test_only_does_not_exist_counts_as_absent(tmp_path, monkeypatch):
+    w = _range_wizard(tmp_path, monkeypatch)
+    w.aws = _CfnError(_missing_stack("p-e-networking"))
+    assert w._networking_stack_state() == "absent"
+    other = _client_error("ValidationError")  # a ValidationError about something else
+    w.aws = _CfnError(other)
+    assert w._networking_stack_state() == "unknown"
+
+
+@pytest.mark.parametrize(
+    "status,state",
+    [
+        ("CREATE_COMPLETE", "deployed"),
+        ("UPDATE_ROLLBACK_COMPLETE", "deployed"),
+        ("DELETE_FAILED", "deployed"),  # the VPC is still there
+        ("DELETE_IN_PROGRESS", "absent"),
+    ],
+)
+def test_stack_status_maps_to_a_state(tmp_path, monkeypatch, status, state):
+    w = _range_wizard(tmp_path, monkeypatch, status=status)
+    assert w._networking_stack_state() == state
+
+
+# ── Review: the second app's secret name is never the gateway app's ──
+
+
+@pytest.mark.parametrize(
+    "current,gateway,expected",
+    [
+        (None, "claude-3p/entra-oidc", "agentcore/entra-platform"),
+        (
+            "agentcore/entra-platform",
+            "claude-3p/entra-oidc",
+            "agentcore/entra-platform",
+        ),
+        # the gateway app already uses the usual name: pick another one
+        (None, "agentcore/entra-platform", "agentcore/entra-agentcore-gateway"),
+        (
+            "agentcore/entra-platform",
+            "agentcore/entra-platform",
+            "agentcore/entra-agentcore-gateway",
+        ),
+        # a single-app run before: identity shares the gateway's secret
+        ("claude-3p/entra-oidc", "claude-3p/entra-oidc", "agentcore/entra-platform"),
+        ("custom/name", "claude-3p/entra-oidc", "custom/name"),
+    ],
+)
+def test_second_app_secret_name_differs_from_the_gateway_app(
+    current, gateway, expected
+):
+    name = setup.second_app_secret_name(current, gateway)
+    assert name == expected and name != gateway
+
+
+def test_second_app_never_overwrites_the_gateway_secret():
+    second = "2c3d4e5f-1111-2222-3333-444455556666"
+    w = _agentcore_wizard({"idp": "cognito"})
+    w.cfg["oidc"]["client_secret_name"] = "agentcore/entra-platform"
+    w.answers["platform_client_id"] = second
+    w.step_agentcore()  # --yes: a second app
+    assert w.stored == [("agentcore/entra-agentcore-gateway", second)]
+    assert (
+        w.platform_identity["client_secret_name"] == "agentcore/entra-agentcore-gateway"
+    )
 
 
 
