@@ -8,17 +8,20 @@
 It covers the AWS-side tasks of docs/walkthrough.md and the platform settings the use
 case depends on:
 
-  0. platform    Region, account pin, security.networking, a platform model in the Region
+  0. platform    Region, account pin, the identity provider (Entra ID, the only one supported
+                 today), security.networking and the VPC range, a platform model in the Region
   1. hostname    hostname, DNS mode (customer CNAME or Route 53 private zone), client CIDRs,
-                 and another platform VPC range if those overlap the default one
+                 and another platform VPC range if those overlap the chosen one
   2. certificate existing ACM cert | NEW ACM public cert (DNS validation) | import | test-only CA
   3. Entra ID    tenant, app, email domains; prints the portal checklist; optional read-only
                  check of the app registration with the Azure CLI (az)
   4. secret      the Entra client secret into Secrets Manager (hidden input, never printed)
   5. models      pick from the Anthropic inference profiles ACTIVE in the Region
   6. teams       Entra App Role -> models, plus the default policy
-  7. write       shows the use-case block, backs up platform.yaml, writes on confirmation
-  8. check       same as `setup.py check`: PASS/WARN/FAIL for everything the deploy needs
+  7. AgentCore   optional tools; a second Entra app (its IDs and secret) or the app of step 3
+  8. write       shows the use-case block, backs up platform.yaml, writes on confirmation
+                 (with the tools, also the platform's identity block)
+  9. check       same as `setup.py check`: PASS/WARN/FAIL for everything the deploy needs
 
 Rules: nothing in AWS is created or changed without an explicit "y"; every step
 can be re-run; no secret value is printed or written to disk outside the
@@ -29,6 +32,7 @@ re-run or a second environment.
 from __future__ import annotations
 
 import argparse
+import builtins
 import getpass
 import importlib.util
 import ipaddress
@@ -603,8 +607,20 @@ class UI:
     def __init__(self, interactive: bool, assume_yes: bool):
         self.interactive = interactive
         self.assume_yes = assume_yes
+        self.count = 0
+
+    def _next(self) -> str:
+        """The label of the next question: Q1), Q2), ... A question keeps its number
+        when it is asked again after an invalid answer."""
+        self.count += 1
+        return f"Q{self.count})"
 
     def ask(self, prompt: str, default: str | None = None, validate=None) -> str:
+        return self._ask(self._next(), prompt, default, validate)
+
+    def _ask(self, label: str, prompt: str, default, validate, gap: bool = True) -> str:
+        if gap and self.interactive:
+            print()  # a blank line between one question and the next
         while True:
             if not self.interactive:
                 if default is None:
@@ -614,7 +630,9 @@ class UI:
                 value = default
             else:
                 shown = f" [{default}]" if default not in (None, "") else ""
-                value = input(f"  {prompt}{shown}: ").strip() or (default or "")
+                value = input(
+                    f"  {input_safe(paint(label, _LILAC))} {prompt}{shown}: "
+                ).strip() or (default or "")
             if validate is None:
                 return value
             err = validate(value)
@@ -627,9 +645,20 @@ class UI:
     def ask_list(
         self, prompt: str, default: list[str] | None = None, validate=None
     ) -> list[str]:
+        return self._ask_list(self._next(), prompt, default, validate)
+
+    def _ask_list(
+        self, label: str, prompt: str, default, validate, gap: bool = True
+    ) -> list[str]:
         # An explicit empty default ("" ) is a complete answer; only a missing
         # default (None) makes a non-interactive run stop.
-        raw = self.ask(prompt, None if default is None else ", ".join(default), None)
+        raw = self._ask(
+            label,
+            prompt,
+            None if default is None else ", ".join(default),
+            None,
+            gap,
+        )
         items = [x.strip() for x in raw.split(",") if x.strip()]
         if validate:
             err = validate(items)
@@ -637,23 +666,33 @@ class UI:
                 if not self.interactive:
                     raise SystemExit(f"FAIL: {prompt}: {err}")
                 print(f"    ! {err}")
-                return self.ask_list(prompt, default, validate)
+                return self._ask_list(label, prompt, default, validate, gap=False)
         return items
 
     def confirm(self, prompt: str, default: bool = False) -> bool:
+        label = self._next()
+        print()
         if self.assume_yes:
-            print(f"  {prompt} [yes: --yes]")
+            print(f"  {label} {prompt} [yes: --yes]")
             return True
         if not self.interactive:
-            print(f"  {prompt} [no: non-interactive without --yes]")
+            print(f"  {label} {prompt} [no: non-interactive without --yes]")
             return False
-        ans = input(f"  {prompt} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+        ans = (
+            input(
+                f"  {input_safe(paint(label, _LILAC))} {prompt} [{'Y/n' if default else 'y/N'}]: "
+            )
+            .strip()
+            .lower()
+        )
         return default if not ans else ans in ("y", "yes")
 
     def choose(self, prompt: str, options: list[str], default: int = 1) -> int:
+        print()
         for i, o in enumerate(options, 1):
             print(f"    {i}. {o}")
-        v = self.ask(
+        v = self._ask(
+            self._next(),
             prompt,
             str(default),
             lambda x: (
@@ -661,12 +700,166 @@ class UI:
                 if x.isdigit() and 1 <= int(x) <= len(options)
                 else f"pick 1-{len(options)}"
             ),
+            gap=False,
         )
         return int(v)
 
 
+_RESET = "\x1b[0m"
+_RED, _GREEN, _YELLOW = "\x1b[31m", "\x1b[32m", "\x1b[33m"
+# Step headers dark blue, section titles light blue, question numbers lilac: all
+# apart from the green/yellow/red of the PASS, WARN and FAIL tags.
+_DARK_BLUE, _LIGHT_BLUE = "\x1b[34m", "\x1b[96m"
+_LILAC = "\x1b[38;5;141m"  # 256-color palette: macOS, Linux and Windows 10+ terminals
+
+
+def use_color(stream=None) -> bool:
+    """Colors only on a terminal, never when output is piped or logged, when NO_COLOR
+    is set, or when TERM is dumb. On Windows they need colorama to switch the console on."""
+    stream = stream or sys.stdout
+    if (
+        not getattr(stream, "isatty", lambda: False)()
+        or os.environ.get("NO_COLOR")
+        or os.environ.get("TERM") == "dumb"
+    ):
+        return False
+    if os.name == "nt":
+        try:
+            import colorama
+
+            colorama.just_fix_windows_console()
+        except ImportError:
+            return False
+    return True
+
+
+def paint(text: str, *codes: str) -> str:
+    return "".join(codes) + text + _RESET if use_color() else text
+
+
+def input_safe(text: str) -> str:
+    """Color codes inside an input() prompt must be marked as non-printing, or line
+    editing (backspace, history) redraws the line wrongly on Linux and macOS. Windows
+    has no such library, and would print the markers."""
+    if os.name == "nt":
+        return text
+    return re.sub(r"(\x1b\[[0-9;]*m)", "\x01\\1\x02", text)
+
+
+def status_tag(level: str) -> str:
+    """[PASS] green, [WARN] yellow, [FAIL] red. The words carry the meaning, not the color."""
+    color = {"PASS": _GREEN, "WARN": _YELLOW, "FAIL": _RED}.get(level)
+    return paint(level, color) if color else level
+
+
+def print(*args, **kwargs) -> None:
+    """The built-in print. A line that starts with '!' is a warning: on a color terminal
+    it, and the lines after it in the same message, are shown in yellow."""
+    if (
+        len(args) == 1
+        and isinstance(args[0], str)
+        and use_color(kwargs.get("file"))
+        and "! " in args[0]
+    ):
+        lines, warning = [], False
+        for line in args[0].split("\n"):
+            warning = warning or line.lstrip().startswith("! ")
+            lines.append(f"{_YELLOW}{line}{_RESET}" if warning else line)
+        args = ("\n".join(lines),)
+    builtins.print(*args, **kwargs)
+
+
 def header(title: str) -> None:
-    print(f"\n=== {title} " + "=" * max(0, 66 - len(title)))
+    rule = "=" * max(3, 66 - len(title))
+    print("\n" + paint(f"=== {title} {rule}", _DARK_BLUE))
+
+
+def intro(title: str, *lines: str) -> None:
+    """A short bold title and a few plain lines that say why the next questions are asked."""
+    print(f"\n  {paint(title, _LIGHT_BLUE)}")
+    for line in lines:
+        print(f"  {line}")
+
+
+def who_am_i(arn: str) -> str:
+    """A short name for the caller: `AWSAdministratorAccess (alice)` for a role session,
+    including the IAM Identity Center ones, which have a long generated name. Anything
+    else is shown as the full ARN."""
+    m = re.fullmatch(r"arn:[^:]+:sts::\d+:assumed-role/([^/]+)/(.+)", arn)
+    if m:
+        role = re.sub(r"^AWSReservedSSO_(.+)_[0-9a-f]{16}$", r"\1", m.group(1))
+        return f"{role} ({m.group(2)})"
+    m = re.fullmatch(r"arn:[^:]+:iam::\d+:user/(.+)", arn)
+    if m:
+        return f"IAM user {m.group(1).rsplit('/', 1)[-1]}"
+    return arn
+
+
+def summary_lines(cfg: dict, platform: dict | None = None) -> list[str]:
+    """What the customer chose, as a short list to read before the block is written.
+    `platform` is what the wizard settled in step 0: account, region and VPC range."""
+    dns = cfg.get("dns") or {}
+    zone = (dns.get("private_zone") or {}).get("name")
+    oidc = cfg.get("oidc") or {}
+    teams = cfg.get("teams") or []
+    models = [m["id"] for m in cfg.get("models") or []]
+
+    def n(xs: list) -> str:
+        return f"{len(xs)} model{'' if len(xs) == 1 else 's'}"
+
+    platform = platform or {}
+    rows = [
+        *(
+            [("AWS account", f"{platform['account']} ({platform['region']})")]
+            if platform.get("account")
+            else []
+        ),
+        *([("Platform VPC", platform["vpc"])] if platform.get("vpc") else []),
+        ("Claude Code", cfg.get("claude_version", "not set")),
+        ("Gateway", f"https://{cfg.get('hostname')}"),
+        (
+            "DNS",
+            f"Route 53 private zone {zone}"
+            if dns.get("mode") == "route53"
+            else "a CNAME in your corporate DNS (after deploying)",
+        ),
+        (
+            "Certificate",
+            "{} ({})".format(
+                cfg.get("certificate_arn", "not set"),
+                "private CA: laptops must trust it"
+                if cfg.get("certificate_private_ca")
+                else "public CA",
+            ),
+        ),
+        ("Client ranges", ", ".join(cfg.get("client_cidrs") or []) or "none"),
+        (
+            "Sign-in",
+            "Microsoft Entra, tenant {}, app {}; allowed email domains: {}".format(
+                oidc.get("tenant_id"),
+                oidc.get("client_id"),
+                ", ".join(oidc.get("allowed_email_domains") or []),
+            ),
+        ),
+        ("Models", f"{len(models)}: {', '.join(models)}"),
+        (
+            "Teams",
+            "; ".join(
+                f"{t['name']} ({', '.join(t.get('entra_roles') or [])}): {n(t.get('models') or [])}"
+                for t in teams
+            )
+            or "none",
+        ),
+        ("Everyone else", n((cfg.get("default") or {}).get("models") or [])),
+        (
+            "AgentCore tools",
+            f"yes (app {cfg['agentcore_tools'].get('client_id')})"
+            if cfg.get("agentcore_tools")
+            else "no",
+        ),
+    ]
+    width = max(len(k) for k, _ in rows)
+    return [f"- {k + ':':<{width + 1}} {v}" for k, v in rows]
 
 
 # ── AWS context ──────────────────────────────────────────────────────────────
@@ -756,15 +949,6 @@ class Wizard:
             ),
         )
         self.aws = Aws(region)
-        print(f"  signed in to AWS account {self.aws.account}")
-        print(f"  as {self.aws.identity}")
-        if not self.ui.confirm(
-            f"Is {self.aws.account} the account to deploy to? (If not, stop and sign in to the right one)",
-            True,
-        ):
-            raise SystemExit(
-                "stopped: sign in to the target account (aws sso login --profile ...) and run again"
-            )
         new = self.text
         if self.raw.get("region") != region:
             new = set_top_scalar(new, "region", region) or new + f"\nregion: {region}\n"
@@ -773,38 +957,42 @@ class Wizard:
             raise SystemExit(
                 f"FAIL: platform.yaml is pinned to account {pinned}, credentials are for {self.aws.account}"
             )
-        if not pinned and self.ui.confirm(
-            f"Pin platform.yaml to account {self.aws.account} (deploys refuse any other)?",
-            True,
-        ):
-            new = (
-                set_nested_scalar(
-                    new, "deployment", "platform_account", f'"{self.aws.account}"'
-                )
-                or new
-            )
-        if not (self.raw.get("security") or {}).get("networking"):
-            print(
-                "  The gateway runs inside the platform's private network (VPC), so this use case\n"
-                "  needs security.networking: true. With it, the deployment includes the EBA\n"
-                f"  networking stack (<project>-<env>-networking): a VPC {platform_vpc(self.raw)} with private\n"
-                "  subnets, a NAT gateway and VPC endpoints (a few USD per day). This only adds the\n"
-                "  stack to platform.yaml; nothing is created until you deploy."
-            )
-            if self.ui.confirm(
-                "Turn on security.networking (the networking stack will be deployed)?",
+        print(
+            f"  Signed in to AWS account {self.aws.account} as {who_am_i(self.aws.identity)}"
+            + (" (the account platform.yaml is pinned to)" if pinned else "")
+        )
+        if not pinned:
+            if not self.ui.confirm(
+                f"Deploy to account {self.aws.account} and pin platform.yaml to it (deploys refuse any other)?",
                 True,
             ):
-                new = (
-                    set_nested_scalar(
-                        new,
-                        "security",
-                        "networking",
-                        "true",
-                        "VPC the use case runs in",
-                    )
-                    or new
+                raise SystemExit(
+                    "stopped: sign in to the target account (aws sso login --profile ...) and run again"
                 )
+            new = put_nested_scalar(
+                new, "deployment", "platform_account", f'"{self.aws.account}"'
+            )
+        new = self._ask_identity(new)
+        networking_on = bool((self.raw.get("security") or {}).get("networking"))
+        deployed = self._networking_stack_deployed()
+        if not deployed:
+            lead = (
+                "needs the networking module (security.networking is already on)."
+                if networking_on
+                else "so the wizard turns on the networking module (security.networking: true)."
+            )
+            intro(
+                "Platform network",
+                f"The gateway runs in the platform's private network, {lead}",
+                "It creates a VPC with a NAT gateway, endpoints for the AWS services the platform",
+                "uses and no inbound access (a few USD per day), and the platform's agent",
+                "runtimes move into it. Nothing is created until you deploy.",
+            )
+        if not networking_on:
+            new = put_nested_scalar(
+                new, "security", "networking", "true", "VPC the use case runs in"
+            )
+        new = self._ask_vpc_range(new, deployed)
         profiles = self.aws.anthropic_profiles()
         model = (self.raw.get("agents") or {}).get(
             "model_id"
@@ -857,6 +1045,86 @@ class Wizard:
         self.answers["region"] = region
         self._write_if_changed(new, "platform settings")
 
+    def _ask_identity(self, new: str) -> str:
+        """The identity provider people sign in with. Only Entra ID is supported today.
+        The app IDs are asked later: the gateway sign-in in step 3, and the AgentCore
+        Gateway app in step 7 (only if the tools are wanted)."""
+        ident = self.raw.get("identity") or {}
+        if ident.get("idp") == "entra_id" and ident.get("mode", "direct") == "direct":
+            print("  Platform sign-in: Microsoft Entra ID")
+            return new
+        intro(
+            "Identity provider",
+            "People sign in to the platform through an identity provider, and the AgentCore",
+            "Gateway checks the same tokens. Microsoft Entra ID is the only one this use case",
+            "supports today. Use the app registered as 'AgentCore Gateway' in the walkthrough.",
+        )
+        self.ui.choose(
+            "Identity provider",
+            ["entra_id: Microsoft Entra ID (the only one supported today)"],
+            1,
+        )
+        return new
+
+    def _networking_stack_deployed(self) -> bool:
+        """True when <project>-<env>-networking exists (not being deleted). Any error,
+        such as no stack or no permission to describe it, counts as not deployed."""
+        name = (
+            f"{self.raw.get('project', 'agentcore-workshop')}-"
+            f"{self.raw.get('environment', 'dev')}-networking"
+        )
+        try:
+            stacks = self.aws.client("cloudformation").describe_stacks(StackName=name)
+            status = stacks["Stacks"][0]["StackStatus"]
+        except Exception:  # noqa: BLE001 - "does not exist" and access errors alike
+            return False
+        return not status.startswith("DELETE")
+
+    def _ask_vpc_range(self, new: str, deployed: bool | None = None) -> str:
+        """Ask for the platform VPC range (security.vpc_cidr), the default in brackets.
+        Not asked once the networking stack is deployed: a new range would replace
+        the VPC and everything in it."""
+        current = platform_vpc(self.raw)
+        if deployed is None:
+            deployed = self._networking_stack_deployed()
+        if deployed:
+            print(
+                f"\n  The networking stack is already deployed, so its VPC range stays {current}.\n"
+                "  Changing security.vpc_cidr now would replace the VPC and everything in it."
+            )
+            return new
+        intro(
+            "Platform VPC range",
+            "The platform VPC needs an address range that none of your corporate networks use.",
+            f"The default is {VPC_CIDR_DEFAULT}; keep it if you have no preference.",
+        )
+
+        def ok(v: str) -> str | None:
+            try:
+                parse_vpc_cidr(v)
+            except ValueError as e:
+                return str(e)
+            return None
+
+        vpc = str(
+            parse_vpc_cidr(
+                self.ui.ask(
+                    "Platform VPC range (a private /16 to /20)",
+                    self.answers.get("vpc_cidr") or current,
+                    ok,
+                )
+            )
+        )
+        if vpc == current:
+            return new
+        return put_nested_scalar(
+            new,
+            "security",
+            "vpc_cidr",
+            vpc,
+            "the platform VPC range; must not overlap client_cidrs",
+        )
+
     # 1 ─────────────────────────────────────────────────────────────────────
     def step_hostname(self) -> None:
         header(
@@ -864,18 +1132,35 @@ class Wizard:
         )
         host_re = re.compile(gc._HOST)
         conf = self.cfg
+        intro(
+            "Hostname and DNS",
+            "Pick a name in a domain your corporate DNS serves, such as claude.corp.example.com.",
+            "It must resolve only to private addresses: Claude Code refuses a gateway on a public one.",
+        )
         conf["hostname"] = self.ui.ask(
             "Gateway hostname developers use (e.g. claude.corp.example.com)",
             self.answers.get("hostname"),
             lambda v: None if host_re.match(v) else "not a valid DNS name",
         )
         dns = self.default_for("dns", {}) or {}
+        intro(
+            "DNS record",
+            "The hostname must point at the gateway's internal load balancer. Choose who creates",
+            "that record:",
+        )
         mode = ["customer", "route53"][
             self.ui.choose(
                 "DNS mode",
                 [
-                    "customer: a CNAME in the customer's corporate DNS (recommended)",
-                    "route53: a Route 53 private hosted zone on the platform VPC",
+                    (
+                        "customer: you add one CNAME in your corporate DNS after deploying (recommended;\n"
+                        "       most corporate DNS can resolve AWS names)"
+                    ),
+                    (
+                        "route53: the stack writes the record in a Route 53 private zone. Use it if your\n"
+                        "       DNS can't resolve AWS names; it also needs a Route 53 Resolver inbound\n"
+                        "       endpoint and a conditional forward of the zone from your DNS"
+                    ),
                 ],
                 2 if dns.get("mode") == "route53" else 1,
             )
@@ -929,6 +1214,11 @@ class Wizard:
                 else None
             )
 
+        intro(
+            "Corporate networks",
+            "Give the networks developers connect from, such as the VPN client pool, not every",
+            "range routed to the VPC. Very wide ranges such as 0.0.0.0/0 are refused.",
+        )
         conf["client_cidrs"] = self.ui.ask_list(
             "Networks developers connect from, comma-separated CIDRs (e.g. 172.16.0.0/16)",
             self.answers.get("client_cidrs"),
@@ -1004,6 +1294,11 @@ class Wizard:
     def step_certificate(self) -> None:
         header("2. TLS certificate in ACM (docs/walkthrough.md: Get a certificate)")
         host = self.cfg["hostname"]
+        intro(
+            "Certificate",
+            f"The load balancer needs a TLS certificate for {host}, in ACM in this Region.",
+            "Which source fits depends on the name; each option says when.",
+        )
         certs = [x for x in self.aws.certificates() if cert_covers(host, x["names"])]
         opts, actions = [], []
         for x in certs:
@@ -1014,7 +1309,8 @@ class Wizard:
         public = is_public_name(host)
         if public:
             opts.append(
-                "request a NEW ACM public certificate (DNS validation; free, auto-renews)"
+                "request a NEW ACM public certificate: for a name in a public domain you own\n"
+                "       (DNS validation; free, renews itself)"
             )
             actions.append(("request", None))
         else:
@@ -1023,8 +1319,14 @@ class Wizard:
                 "  validated for it, so that option is not offered. Use your PKI or the test CA."
             )
         opts += [
-            "import a certificate from your PKI (PEM files)",
-            "TEST ONLY: create a local test CA and import a certificate signed by it",
+            (
+                "import a certificate from your company PKI (PEM files): for an internal-only name\n"
+                "       such as .internal or .corp"
+            ),
+            (
+                "TEST ONLY: create a local test CA and import a certificate signed by it\n"
+                "       (laptops must trust that CA)"
+            ),
         ]
         actions += [("import", None), ("testca", None)]
         current = self.default_for("certificate_arn")
@@ -1228,11 +1530,17 @@ class Wizard:
         header(
             "3. Microsoft Entra ID (docs/walkthrough.md: Register the Entra application)"
         )
+        intro(
+            "Sign-in",
+            "Employees sign in with Microsoft Entra ID. These values come from the app you",
+            "registered for the gateway. The email domains limit who can sign in.",
+        )
         guid = re.compile(gc._GUID)
         old = self.default_for("oidc", {}) or {}
+        platform = self.raw.get("identity") or {}
         tenant = self.ui.ask(
             "Directory (tenant) ID (Entra admin center > Overview)",
-            self.answers.get("tenant_id"),
+            self.answers.get("tenant_id") or platform.get("tenant_id") or None,
             lambda v: None if guid.match(v) else "not a GUID",
         )
         client = self.ui.ask(
@@ -1334,7 +1642,18 @@ class Wizard:
     # 4 ─────────────────────────────────────────────────────────────────────
     def step_secret(self) -> None:
         header("4. Entra client secret in Secrets Manager")
-        name = self.cfg["oidc"]["client_secret_name"]
+        intro(
+            "Client secret",
+            "The gateway signs in to Entra with the app's client secret, kept in Secrets Manager.",
+            "Employees never see it. Type it hidden: the wizard sends it only to Secrets Manager.",
+            "Find it in Entra: App registrations > your app > Certificates & secrets > Client secrets.",
+            "Copy the Value column (not the Secret ID). Entra shows it once: click New client secret",
+            "if you no longer have it.",
+        )
+        oidc = self.cfg["oidc"]
+        self._store_secret(oidc["client_secret_name"], oidc["client_id"])
+
+    def _store_secret(self, name: str, client_id: str | None) -> None:
         sm = self.aws.client("secretsmanager")
         try:
             meta = sm.describe_secret(SecretId=name)
@@ -1344,7 +1663,7 @@ class Wizard:
                 )
             print(f"  {name} exists (value not read)")
             if not self.ui.confirm(
-                "Replace its value (for example after rotating the secret in Entra)?",
+                f"Replace the value of {name} (for example after rotating the secret in Entra)?",
                 False,
             ):
                 return
@@ -1358,7 +1677,7 @@ class Wizard:
         except sm.exceptions.ResourceNotFoundException:
             pass
         value = getpass.getpass(
-            f"  Client secret VALUE of app {self.cfg['oidc']['client_id']} (hidden): "
+            f"  Client secret VALUE of app {client_id} for {name} (hidden): "
         )
         if not value:
             raise SystemExit("stopped: no secret value entered")
@@ -1375,15 +1694,17 @@ class Wizard:
     # 5 ─────────────────────────────────────────────────────────────────────
     def step_models(self) -> None:
         header(f"5. Model catalog (Anthropic profiles ACTIVE in {self.aws.region})")
+        intro(
+            "Models",
+            "Pick the Bedrock models people can use. The next step gives each team a subset.",
+            "eu./us./apac. keep inference in that geography; global. routes worldwide.",
+        )
         profiles = self.aws.anthropic_profiles()
         prev = self.answers.get("models") or [
             m["bedrock"] for m in self.existing.get("models", [])
         ]
         for i, p in enumerate(profiles, 1):
             print(f"    {i:2}. {p}{'   *' if p in prev else ''}")
-        print(
-            "  eu./us./apac. keep inference in that geography; global. routes worldwide."
-        )
         default = (
             ",".join(str(profiles.index(p) + 1) for p in prev if p in profiles) or None
         )
@@ -1425,6 +1746,11 @@ class Wizard:
     # 6 ─────────────────────────────────────────────────────────────────────
     def step_teams(self) -> None:
         header("6. Teams (Entra App Role -> models) and the default policy")
+        intro(
+            "Teams",
+            "A team is an Entra App Role. A person gets the models and tool rules of the first",
+            "team whose role they have; everyone else gets the default policy at the end.",
+        )
         ids = [m["id"] for m in self.cfg["models"]]
         print(f"  catalog: {', '.join(ids)}")
         if getattr(self, "app_roles", None):
@@ -1464,7 +1790,7 @@ class Wizard:
             print(f"  team {i + 1}:")
             t = {
                 "name": self.ui.ask(
-                    "    team label for platform.yaml (lowercase, e.g. engineering; the Entra role comes next)",
+                    "Team label for platform.yaml (lowercase, e.g. engineering; the Entra role comes next)",
                     p.get("name"),
                     lambda v: (
                         None
@@ -1473,14 +1799,14 @@ class Wizard:
                     ),
                 ),
                 "entra_roles": self.ui.ask_list(
-                    "    Entra App Role value(s), exact spelling as in Entra (e.g. Claude.Engineering)",
+                    "Entra App Role value(s), exact spelling as in Entra (e.g. Claude.Engineering)",
                     [r for r in p.get("entra_roles") or [] if valid_role(r)] or None,
                     roles_ok,
                 ),
-                "models": ask_models("    models", p.get("models", ids)),
+                "models": ask_models("Models this team can use", p.get("models", ids)),
             }
             deny = self.ui.ask_list(
-                "    denied Claude Code tools (empty for none)",
+                "Claude Code tools this team can't use (empty for none, e.g. WebFetch, WebSearch)",
                 p.get("deny_tools") or [],
             )
             if deny:
@@ -1519,14 +1845,20 @@ class Wizard:
                 )
         self.cfg["teams"] = merged
         pd = self.answers.get("default") or self.existing.get("default") or {}
-        print(
-            "  default policy (signed in, in no team; its denied tools apply to every team):"
+        intro(
+            "Default policy",
+            "People who sign in but have none of the team roles above get these models.",
+            "The tools denied here also apply to every team.",
         )
         # An explicit `models: []` is a deny-all policy; only a missing key gets
         # the suggested model.
-        default = {"models": ask_models("    models", pd.get("models", ids[-1:]))}
+        default = {
+            "models": ask_models(
+                "Models for people in no team", pd.get("models", ids[-1:])
+            )
+        }
         deny = self.ui.ask_list(
-            "    denied tools for everyone",
+            "Claude Code tools denied for everyone (empty for none)",
             pd.get("deny_tools", ["Read(./.env)"]),
         )
         if deny:
@@ -1544,11 +1876,11 @@ class Wizard:
     # 7 ─────────────────────────────────────────────────────────────────────
     def step_agentcore(self) -> None:
         header("7. AgentCore Gateway tools in Claude Code and Cowork (optional)")
-        print(
-            "  Adds the platform's AgentCore Gateway (web search and other targets) as an\n"
-            "  MCP server. People sign in to it with Entra ID; no proxy, no Cognito.\n"
-            "  Needs: the platform on identity.mode: direct with the 'AgentCore Gateway'\n"
-            "  Entra app (docs/walkthrough.md: Register the AgentCore Gateway in Entra)."
+        intro(
+            "AgentCore tools",
+            "Adds the platform's AgentCore Gateway (web search and other targets) as an MCP",
+            "server. People sign in to it with Entra ID; no proxy, no Cognito. It needs the",
+            "platform's auth and gateway stacks; without the tools, only networking is deployed.",
         )
         prev = self.existing.get("agentcore_tools") or {}
         if not self.ui.confirm(
@@ -1556,28 +1888,57 @@ class Wizard:
         ):
             self.cfg.pop("agentcore_tools", None)
             return
+        oidc = self.cfg["oidc"]
         ident = self.raw.get("identity") or {}
-        direct = ident.get("idp") == "entra_id" and ident.get("mode") == "direct"
-        if not direct:
-            print(
-                "  ! platform.yaml identity is not Entra direct mode, so the AgentCore\n"
-                "    Gateway won't accept Entra sign-ins. Set identity: idp entra_id,\n"
-                "    mode direct, tenant_id, client_id, client_secret_name (walkthrough)."
+        current = ident.get("client_id") if ident.get("idp") == "entra_id" else None
+        intro(
+            "AgentCore Gateway app",
+            "The AgentCore Gateway checks Entra tokens of one app. The walkthrough recommends a",
+            "second app for it ('Register the AgentCore Gateway in Entra'), so its settings",
+            "can't affect the gateway sign-in. Without one, the app from step 3 is used.",
+        )
+        second = self.ui.confirm(
+            "Do you have (or will you create) a second Entra app for the AgentCore Gateway?",
+            bool(current) and current != oidc["client_id"],
+        )
+        if second:
+            guid = re.compile(gc._GUID)
+
+            def second_app_ok(v: str) -> str | None:
+                if not guid.match(v):
+                    return "not a GUID"
+                if v == oidc["client_id"]:
+                    return (
+                        "that is the gateway app from step 3; answer no above to use it"
+                    )
+                return None
+
+            tenant = self.ui.ask(
+                "Directory (tenant) ID of that app",
+                ident.get("tenant_id") or oidc["tenant_id"],
+                lambda v: None if guid.match(v) else "not a GUID",
             )
-            if not self.ui.confirm("Add the tools anyway and fix identity later?"):
-                self.cfg.pop("agentcore_tools", None)
-                return
-        block: dict[str, Any] = {
-            "client_id": self.ui.ask(
-                "Application (client) ID of the 'AgentCore Gateway' Entra app",
-                prev.get("client_id") or (ident.get("client_id") if direct else None),
-                lambda v: None if re.match(gc._GUID, v) else "a GUID",
+            client = self.ui.ask(
+                "Application (client) ID of the 'AgentCore Gateway' app",
+                self.answers.get("platform_client_id")
+                or (current if current != oidc["client_id"] else None)
+                or prev.get("client_id"),
+                second_app_ok,
             )
+            secret = ident.get("client_secret_name") or "agentcore/entra-platform"
+            if secret == oidc["client_secret_name"]:
+                secret = "agentcore/entra-platform"
+            self._store_secret(secret, client)
+        else:
+            tenant, client = oidc["tenant_id"], oidc["client_id"]
+            secret = oidc["client_secret_name"]
+            print(f"  Using the gateway app {client} and its secret {secret}.")
+        self.platform_identity = {
+            "tenant_id": tenant,
+            "client_id": client,
+            "client_secret_name": secret,
         }
-        if direct and block["client_id"] != ident.get("client_id"):
-            print(
-                "  ! differs from identity.client_id; the gateway accepts only that app's tokens"
-            )
+        block: dict[str, Any] = {"client_id": client}
         names = [t["name"] for t in self.cfg.get("teams", [])]
 
         def teams_ok(v: str) -> str | None:
@@ -1635,13 +1996,34 @@ class Wizard:
                     ) from None
                 self.step_teams()
                 cfg.update(teams=self.cfg["teams"], default=self.cfg["default"])
+        print(paint("  What you chose", _LIGHT_BLUE))
+        aws = getattr(self, "aws", None)
+        platform = {
+            "account": aws.account if aws else None,
+            "region": aws.region if aws else None,
+            "vpc": platform_vpc(self.raw),
+        }
+        for line in summary_lines(cfg, platform):
+            print(f"    {line}")
+        print(f"\n  The block that will be written to {self.manifest}:\n")
         print(render_block(cfg))
         if not self.ui.confirm(
             f"Write this block into {self.manifest} (a backup goes to {BACKUP_DIR})?",
             True,
         ):
             raise SystemExit("stopped: platform.yaml unchanged")
-        self._write_if_changed(upsert_use_case_block(self.text, cfg), "use-case block")
+        text = self.text
+        ident = getattr(self, "platform_identity", None)
+        if ident and cfg.get("agentcore_tools"):
+            for key, value in (
+                ("idp", "entra_id"),
+                ("mode", "direct"),
+                ("tenant_id", f'"{ident["tenant_id"]}"'),
+                ("client_id", f'"{ident["client_id"]}"'),
+                ("client_secret_name", ident["client_secret_name"]),
+            ):
+                text = put_nested_scalar(text, "identity", key, value)
+        self._write_if_changed(upsert_use_case_block(text, cfg), "use-case block")
         self._save_answers()
 
     def _claude_version(self) -> str:
@@ -1704,7 +2086,7 @@ def check(manifest: Path) -> int:
 
     def record_result(level, msg):
         results.append((level, msg))
-        print(f"  [{level}] {msg}")
+        print(f"  [{status_tag(level)}] {msg}")
 
     raw = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
     block = (raw.get("use_cases") or {}).get(USE_CASE)

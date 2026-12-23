@@ -6,6 +6,24 @@ All notable changes to the accelerator are recorded here.
 
 ### Added
 
+- The `claude-3p-on-bedrock` setup wizard asks for the platform VPC range
+  (`security.vpc_cidr`) when it enables networking, with `10.0.0.0/16` as the
+  default, instead of only when your corporate ranges overlap it. It doesn't ask
+  once the networking stack is deployed, since a new range would replace the VPC.
+  The README no longer lists the fixed range as a limitation, and
+  `platform.example.yaml` sets `vpc_cidr` explicitly.
+- The wizard asks for the identity provider in its first step (Microsoft Entra
+  ID, the only one the use case supports today). When you turn on the AgentCore
+  tools, it asks whether you have a second Entra app for the AgentCore Gateway
+  (recommended): if so, it takes that app's IDs and stores its secret; if not,
+  it uses the gateway app from step 3. It then writes the platform's `identity`
+  block in Entra direct mode with the use-case block. Before, a Cognito
+  `platform.yaml` needed that block written by hand. Without the tools, `identity`
+  is left unchanged. The presets are unchanged.
+- The wizard's output is easier to scan: numbered questions (Q1, Q2, ...), bold step titles, green, yellow and red
+  `[PASS]`, `[WARN]` and `[FAIL]` tags, yellow warnings, and a short "What you
+  chose" list before it writes `platform.yaml`. Colors appear only on a terminal
+  (not in logs or pipes, and not when `NO_COLOR` is set).
 - `security.client_subnets: true` adds one `/24` "Clients" subnet per AZ to the
   platform VPC for machines people work on inside it (a test desktop, a bastion):
   internet through the NAT gateway and no public IPs, which accounts with VPC Block
