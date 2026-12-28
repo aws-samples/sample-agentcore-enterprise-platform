@@ -1472,6 +1472,91 @@ def private_subnet_cidrs(vpc_cidr: str, az_count: int = 2) -> list[str]:
     return [str(s) for s in subnets[az_count : 2 * az_count]]
 
 
+_ACM_ARN_RE = r"^arn:aws[a-z-]*:acm:[a-z0-9-]+:\d{12}:certificate/[0-9a-f-]+$"
+# AWS Client VPN accepts only these session lengths (hours).
+CLIENT_VPN_SESSION_HOURS = (8, 10, 12, 24)
+
+
+class ClientVpnConfig(BaseModel):
+    """AWS Client VPN into the platform VPC, for non-production use (workshops,
+    proofs of concept, dev accounts). Certificate (mutual TLS) authentication.
+
+    Production reaches the platform over Site-to-Site VPN, Transit Gateway or
+    Direct Connect, which the platform records but does not create: the
+    deployment.mode: production check below refuses this block.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    # Addresses the VPN hands to connected laptops. Client VPN needs a /22 to
+    # /12 outside the VPC; it cannot change after the endpoint exists.
+    client_cidr: str
+    # Imported ACM certificate the endpoint presents (server cert + key + chain).
+    server_certificate_arn: str = Field(pattern=_ACM_ARN_RE)
+    # ACM certificate whose CA signed the client certificates. Left out: the
+    # server certificate's chain, which is right when one CA signs both
+    # (scripts/client_vpn.py certs does exactly that).
+    client_root_certificate_arn: str = ""
+    # true: only VPC traffic enters the tunnel; the laptop keeps its own internet
+    # path. false sends everything through the VPC, which VPN clients have no
+    # internet route out of, so laptops lose the internet while connected.
+    split_tunnel: bool = True
+    session_timeout_hours: int = 12
+    transport: Literal["udp", "tcp"] = "udp"
+    port: Literal[443, 1194] = 443
+
+    @field_validator("client_cidr")
+    @classmethod
+    def _client_cidr_shape(cls, v: str) -> str:
+        try:
+            net = ipaddress.ip_network(v, strict=True)
+        except ValueError as exc:
+            raise ValueError(f"security.client_vpn.client_cidr {v!r}: {exc}") from exc
+        if net.version != 4:
+            raise ValueError("security.client_vpn.client_cidr must be IPv4")
+        if not 12 <= net.prefixlen <= 22:
+            raise ValueError(
+                f"security.client_vpn.client_cidr {v} must be a /22 to /12 "
+                "(AWS Client VPN limit)"
+            )
+        return str(net)
+
+    @field_validator("client_root_certificate_arn")
+    @classmethod
+    def _client_root_shape(cls, v: str) -> str:
+        if v and not re.fullmatch(_ACM_ARN_RE.strip("^$"), v):
+            raise ValueError(
+                f"security.client_vpn.client_root_certificate_arn {v!r} is not an "
+                "ACM certificate ARN"
+            )
+        return v
+
+    @field_validator("session_timeout_hours")
+    @classmethod
+    def _session_hours(cls, v: int) -> int:
+        if v not in CLIENT_VPN_SESSION_HOURS:
+            raise ValueError(
+                f"security.client_vpn.session_timeout_hours must be one of "
+                f"{', '.join(map(str, CLIENT_VPN_SESSION_HOURS))}"
+            )
+        return v
+
+    @property
+    def client_root_arn(self) -> str:
+        return self.client_root_certificate_arn or self.server_certificate_arn
+
+    def placeholder_messages(self) -> list[str]:
+        return [
+            f"security.client_vpn.{name} is a placeholder ({arn}): import the "
+            "certificates with scripts/client_vpn.py certs and paste the ARNs"
+            for name, arn in (
+                ("server_certificate_arn", self.server_certificate_arn),
+                ("client_root_certificate_arn", self.client_root_certificate_arn),
+            )
+            if arn and (":000000000000:" in arn or "/00000000-" in arn)
+        ]
+
+
 class SecurityConfig(BaseModel):
     networking: bool = False  # VPC mode for the runtimes
     # The VPC's address range. Pick it before the first deploy: changing it later
@@ -1481,6 +1566,8 @@ class SecurityConfig(BaseModel):
     # One /24 "Clients" subnet per AZ for machines people work on inside the VPC
     # (a test desktop, a bastion). Internet through the NAT gateway, no public IPs.
     client_subnets: bool = False
+    # Absent = no Client VPN. Non-production only (see ClientVpnConfig).
+    client_vpn: ClientVpnConfig | None = None
     cloudtrail_alerting: bool = False  # the security stack (trail + alerting)
     resource_policies: bool = False
     egress_filter: bool = False
@@ -1534,6 +1621,27 @@ class SecurityConfig(BaseModel):
                 "security.client_subnets adds subnets to the platform VPC: set "
                 "security.networking: true"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _client_vpn_fits_the_vpc(self) -> SecurityConfig:
+        vpn = self.client_vpn
+        if vpn is None:
+            return self
+        if not (self.networking and self.client_subnets):
+            raise ValueError(
+                "security.client_vpn connects through the platform VPC's Clients "
+                "subnets: set security.networking: true and security.client_subnets: true"
+            )
+        if ipaddress.ip_network(vpn.client_cidr).overlaps(
+            parse_vpc_cidr(self.vpc_cidr)
+        ):
+            raise ValueError(
+                f"security.client_vpn.client_cidr {vpn.client_cidr} overlaps "
+                f"security.vpc_cidr {self.vpc_cidr}: Client VPN requires a client "
+                "range outside the VPC"
+            )
+        _refuse_placeholders(vpn.placeholder_messages())
         return self
 
     @model_validator(mode="after")
@@ -2631,6 +2739,30 @@ class PlatformConfig(BaseModel):
     migration: MigrationConfig | None = None
 
     model_config = {"extra": "forbid"}  # a typo'd key is an error, not a no-op
+
+    @model_validator(mode="after")
+    def _client_vpn_is_not_for_production(self) -> PlatformConfig:
+        vpn = self.security.client_vpn
+        if vpn is None:
+            return self
+        if self.deployment.mode == "production":
+            raise ValueError(
+                "security.client_vpn is for workshops, proofs of concept and dev "
+                "accounts. In production, connect the corporate network with "
+                "Site-to-Site VPN, Transit Gateway or Direct Connect (owned by your "
+                "network team) and list those ranges in each use case's client "
+                "networks; remove security.client_vpn"
+            )
+        for name, arn in (
+            ("server_certificate_arn", vpn.server_certificate_arn),
+            ("client_root_certificate_arn", vpn.client_root_certificate_arn),
+        ):
+            if arn and arn.split(":")[3] != self.region:
+                raise ValueError(
+                    f"security.client_vpn.{name} is in {arn.split(':')[3]} but the "
+                    f"platform deploys to {self.region}: ACM certificates are regional"
+                )
+        return self
 
     @model_validator(mode="after")
     def _derived_names_fit_service_limits(self) -> PlatformConfig:
@@ -3971,6 +4103,14 @@ def design_plan(config: PlatformConfig, account: str = "") -> list[str]:
                 else ""
             ),
         ]
+        if config.security.client_vpn:
+            vpn = config.security.client_vpn
+            lines.append(
+                f"Client VPN: clients {vpn.client_cidr}, certificate auth, "
+                f"{'split' if vpn.split_tunnel else 'full'} tunnel, "
+                f"{vpn.transport}/{vpn.port}, sessions {vpn.session_timeout_hours}h "
+                "(billed per associated subnet-hour while it exists)"
+            )
     on = [
         name
         for name, flag in (

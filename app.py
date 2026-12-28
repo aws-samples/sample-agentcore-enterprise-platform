@@ -505,6 +505,7 @@ if enable_networking and not is_fed_platform:
         environment=env_name,
         vpc_cidr=vpc_cidr,
         client_subnets=enable_client_subnets,
+        client_vpn=platform_config.security.client_vpn if platform_config else None,
         enable_vpc_endpoints=True,
         org_id=org_id,
         migration_private_dependencies=migration_private_dependencies,
