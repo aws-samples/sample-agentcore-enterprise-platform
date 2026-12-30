@@ -110,12 +110,14 @@ up as a server named **agentcore** in Claude Code and in Cowork's
 **Connectors**. Each person connects it once with their Entra sign-in.
 
 1. Do [Register the AgentCore Gateway in Entra](walkthrough.md#register-the-agentcore-gateway-in-entra)
-   and deploy the platform's `auth` and `gateway` stacks with web search on:
+   (a second app, or the gateway sign-in app with the extra settings listed
+   there) and deploy the platform's `auth` and `gateway` stacks with web search on:
    ```yaml
    gateway:
      web_search: "on"
    ```
-2. Add the block, then deploy as above:
+2. Run the setup wizard and answer **yes** at step 7: it writes the block and
+   the platform's `identity`. By hand, add the block, then deploy as above:
    ```yaml
    use_cases:
      claude-3p-on-bedrock:
