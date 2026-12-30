@@ -215,7 +215,8 @@ reach, by security group:
   still decide what a caller may do;
 - a use case's target only when that use case opts in: it allows the security
   group published at `/{project}/{environment}/networking/client-vpn/security-group-id`
-  and adds the matching egress rule to it. No use case does this yet.
+  and adds the matching egress rule to it. `claude-3p-on-bedrock` does this with
+  `client_vpn_access: true`.
 
 Nothing else in the VPC is reachable, even a target that allows the whole VPC
 range.
