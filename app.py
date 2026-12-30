@@ -505,6 +505,7 @@ if enable_networking and not is_fed_platform:
         environment=env_name,
         vpc_cidr=vpc_cidr,
         client_subnets=enable_client_subnets,
+        client_vpn=platform_config.security.client_vpn if platform_config else None,
         enable_vpc_endpoints=True,
         org_id=org_id,
         migration_private_dependencies=migration_private_dependencies,
@@ -974,6 +975,21 @@ if platform_config and platform_config.use_cases:
             )
             if networking_stack and enable_client_subnets
             else []
+        ),
+        # security.client_vpn is deployed: its security group id is published at
+        # {ssm_prefix}/networking/client-vpn/security-group-id for use cases to allow.
+        "client_vpn": bool(
+            networking_stack and networking_stack.client_vpn_endpoint is not None
+        ),
+        # Addresses the Client VPN hands to laptops; use cases check their own
+        # client networks against it. Empty without security.client_vpn.
+        "client_vpn_cidr": (
+            platform_config.security.client_vpn.client_cidr
+            if networking_stack
+            and networking_stack.client_vpn_endpoint is not None
+            and platform_config
+            and platform_config.security.client_vpn
+            else ""
         ),
         "public_subnet_cidrs": (
             public_subnet_cidrs(

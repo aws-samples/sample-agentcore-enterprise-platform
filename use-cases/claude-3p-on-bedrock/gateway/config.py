@@ -406,6 +406,12 @@ class Claude3pConfig(_Strict):
     # Networks developers connect FROM (VPN client pool, corporate ranges).
     # The ALB admits only these on 443. Not the VPC CIDR.
     client_cidrs: list[str] = Field(min_length=1)
+    # Off unless set to true. Independent of client_cidrs: also admit the
+    # platform's Client VPN users (security.client_vpn, non-production) by
+    # allowing the VPN's security group on the ALB. Client VPN source-NATs to its
+    # interfaces in the Clients subnets, so stack.py adds those subnets to the
+    # gateway's own allow-list (gateway_ip_allowlist) as well.
+    client_vpn_access: bool = False
     # CIDRs of the subnets the internal ALB is in (the platform VPC's private
     # subnets). Lets the gateway resolve real client IPs from X-Forwarded-For
     # for per-IP rate limits and audit. If wrong, every client looks like the
@@ -746,7 +752,9 @@ def bedrock_resource_arns(
     return sorted(arns)
 
 
-def render_gateway_yaml(cfg: Claude3pConfig, stack_region: str) -> str:
+def render_gateway_yaml(
+    cfg: Claude3pConfig, stack_region: str, vpn_source_cidrs: tuple[str, ...] = ()
+) -> str:
     """gateway.yaml as delivered to the task. No secret values: credentials are
     ${VAR} references resolved at boot from the task's Secrets Manager env."""
     oidc: dict[str, Any] = {
@@ -814,7 +822,8 @@ def render_gateway_yaml(cfg: Claude3pConfig, stack_region: str) -> str:
     if cfg.spend_admin_roles:
         doc["admin"] = {"admin_groups": cfg.spend_admin_roles}
     if cfg.gateway_ip_allowlist:
-        doc["access_control"] = {"allow_cidrs": cfg.client_cidrs}
+        # Client VPN users arrive from the VPN's interfaces in the Clients subnets.
+        doc["access_control"] = {"allow_cidrs": [*cfg.client_cidrs, *vpn_source_cidrs]}
     if cfg.telemetry.mode == "sidecar":
         doc["telemetry"] = {
             # 127.0.0.1, not localhost: the collector binds IPv4 loopback only.
